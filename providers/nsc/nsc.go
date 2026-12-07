@@ -93,7 +93,11 @@ func (a *NscProvider) loadOperator(si store.IStore) (*authb.OperatorData, error)
 	if kp != nil {
 		od.Key, _ = authb.KeyFromNkey(kp, nkeys.PrefixByteOperator)
 	} else {
-		od.Key, _ = authb.KeyFrom(oc.Subject, nkeys.PrefixByteOperator)
+		pub := oc.SubjectPublicKey()
+		if pub == "" {
+			pub = oc.Subject
+		}
+		od.Key, _ = authb.KeyFrom(pub, nkeys.PrefixByteOperator)
 	}
 	if len(oc.SigningKeys) > 0 {
 		for _, sk := range oc.SigningKeys {
@@ -106,7 +110,7 @@ func (a *NscProvider) loadOperator(si store.IStore) (*authb.OperatorData, error)
 			}
 		}
 	}
-	od.AccountDatas, err = a.loadAccounts(si, ks)
+	od.AccountDatas, err = a.loadAccounts(si, ks, oc)
 	if err != nil {
 		return nil, err
 	}
@@ -116,14 +120,14 @@ func (a *NscProvider) loadOperator(si store.IStore) (*authb.OperatorData, error)
 	return od, err
 }
 
-func (a *NscProvider) loadAccounts(si store.IStore, ks store.KeyStore) ([]*authb.AccountData, error) {
+func (a *NscProvider) loadAccounts(si store.IStore, ks store.KeyStore, oc *jwt.OperatorClaims) ([]*authb.AccountData, error) {
 	var datas []*authb.AccountData
 	accountNames, err := si.ListSubContainers(store.Accounts)
 	if err != nil {
 		return nil, err
 	}
 	for _, name := range accountNames {
-		data, err := a.loadAccount(si, ks, name)
+		data, err := a.loadAccount(si, ks, oc, name)
 		if err != nil {
 			return nil, err
 		}
@@ -132,14 +136,18 @@ func (a *NscProvider) loadAccounts(si store.IStore, ks store.KeyStore) ([]*authb
 	return datas, nil
 }
 
-func (a *NscProvider) loadAccount(si store.IStore, ks store.KeyStore, name string) (*authb.AccountData, error) {
+func (a *NscProvider) loadAccount(si store.IStore, ks store.KeyStore, oc *jwt.OperatorClaims, name string) (*authb.AccountData, error) {
 	ad := &authb.AccountData{BaseData: authb.BaseData{EntityName: name}}
 	token, err := si.ReadRawAccountClaim(name)
 	if err != nil {
 		return nil, err
 	}
 	ad.Token = string(token)
-	ad.Claim, err = jwt.DecodeAccountClaims(ad.Token)
+	var resolver jwt.KeyResolver
+	if oc != nil {
+		resolver = oc.ResolveKey
+	}
+	ad.Claim, err = authb.DecodeAccountClaimsWithResolver(ad.Token, resolver)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +156,11 @@ func (a *NscProvider) loadAccount(si store.IStore, ks store.KeyStore, name strin
 	if k != nil {
 		ad.Key, _ = authb.KeyFromNkey(k, nkeys.PrefixByteAccount)
 	} else {
-		ad.Key, _ = authb.KeyFrom(ad.Claim.Subject, nkeys.PrefixByteAccount)
+		pub := ad.Claim.SubjectPublicKey()
+		if pub == "" {
+			pub = ad.Claim.Subject
+		}
+		ad.Key, _ = authb.KeyFrom(pub, nkeys.PrefixByteAccount)
 	}
 	keys := ad.Claim.SigningKeys.Keys()
 	for _, k := range keys {
@@ -161,7 +173,7 @@ func (a *NscProvider) loadAccount(si store.IStore, ks store.KeyStore, name strin
 		}
 	}
 
-	ad.UserDatas, err = a.loadUsers(si, ks, name)
+	ad.UserDatas, err = a.loadUsers(si, ks, ad.Claim, name)
 	if err != nil {
 		return nil, err
 	}
@@ -173,14 +185,14 @@ func (a *NscProvider) loadAccount(si store.IStore, ks store.KeyStore, name strin
 	return ad, err
 }
 
-func (a *NscProvider) loadUsers(si store.IStore, ks store.KeyStore, account string) ([]*authb.UserData, error) {
+func (a *NscProvider) loadUsers(si store.IStore, ks store.KeyStore, ac *jwt.AccountClaims, account string) ([]*authb.UserData, error) {
 	var datas []*authb.UserData
 	names, err := si.ListEntries(store.Accounts, account, store.Users)
 	if err != nil {
 		return nil, err
 	}
 	for _, name := range names {
-		data, err := a.loadUser(si, ks, account, name)
+		data, err := a.loadUser(si, ks, ac, account, name)
 		if err != nil {
 			return nil, err
 		}
@@ -189,7 +201,7 @@ func (a *NscProvider) loadUsers(si store.IStore, ks store.KeyStore, account stri
 	return datas, nil
 }
 
-func (a *NscProvider) loadUser(si store.IStore, ks store.KeyStore, account string, name string) (*authb.UserData, error) {
+func (a *NscProvider) loadUser(si store.IStore, ks store.KeyStore, ac *jwt.AccountClaims, account string, name string) (*authb.UserData, error) {
 	var err error
 	ud := &authb.UserData{BaseData: authb.BaseData{EntityName: name}}
 	token, err := si.ReadRawUserClaim(account, name)
@@ -197,7 +209,7 @@ func (a *NscProvider) loadUser(si store.IStore, ks store.KeyStore, account strin
 		return nil, err
 	}
 	ud.Token = string(token)
-	ud.Claim, err = jwt.DecodeUserClaims(ud.Token)
+	ud.Claim, err = authb.DecodeUserClaimsForAccount(ud.Token, ac)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +221,11 @@ func (a *NscProvider) loadUser(si store.IStore, ks store.KeyStore, account strin
 	if kp != nil {
 		ud.Key, err = authb.KeyFromNkey(kp, nkeys.PrefixByteUser)
 	} else {
-		ud.Key, err = authb.KeyFrom(ud.Claim.Subject, nkeys.PrefixByteUser)
+		pub := ud.Claim.SubjectPublicKey()
+		if pub == "" {
+			pub = ud.Claim.Subject
+		}
+		ud.Key, err = authb.KeyFrom(pub, nkeys.PrefixByteUser)
 	}
 	if err != nil {
 		return nil, err
@@ -287,7 +303,10 @@ func (a *NscProvider) Store(operators []*authb.OperatorData) error {
 					return err
 				}
 			}
+			account.DeletedUsers = nil
+			account.ReplacedSubjects = nil
 		}
+		o.ReplacedSubjects = nil
 		for _, account := range o.DeletedAccounts {
 			if !s.Has(store.Accounts, account.EntityName) {
 				continue
@@ -311,7 +330,7 @@ func (a *NscProvider) Store(operators []*authb.OperatorData) error {
 				if err := s.Delete(store.Accounts, account.EntityName, store.Users, store.JwtName(u.EntityName)); err != nil {
 					return err
 				}
-				if err := ks.Remove(u.Key.Public); err != nil {
+				if err := ks.Remove(u.Key.ID); err != nil {
 					return err
 				}
 			}
@@ -327,11 +346,11 @@ func (a *NscProvider) Store(operators []*authb.OperatorData) error {
 			if err := s.Delete(store.Accounts, account.EntityName); err != nil {
 				return err
 			}
-			if err := ks.Remove(account.Key.Public); err != nil {
+			if err := ks.Remove(account.Key.ID); err != nil {
 				return err
 			}
 			for _, sk := range account.AccountSigningKeys {
-				if err := ks.Remove(sk.Public); err != nil {
+				if err := ks.Remove(sk.ID); err != nil {
 					return err
 				}
 			}

@@ -1,6 +1,8 @@
 package authb
 
 import (
+	"fmt"
+
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nkeys"
 )
@@ -9,14 +11,30 @@ type accountSigningKeys struct {
 	data *AccountData
 }
 
+func (as *accountSigningKeys) resolveMapKey(key string) (string, jwt.Scope, bool) {
+	if v, ok := as.data.Claim.SigningKeys[key]; ok {
+		return key, v, true
+	}
+	targetID := CanonicalKeyID(key)
+	for pub, v := range as.data.Claim.SigningKeys {
+		if pub == targetID || CanonicalKeyID(pub) == targetID {
+			return pub, v, true
+		}
+	}
+	return "", nil, false
+}
+
 func (as *accountSigningKeys) List() []string {
-	v := make([]string, len(as.data.Claim.SigningKeys))
-	copy(v, as.data.Claim.SigningKeys.Keys())
+	keys := as.data.Claim.SigningKeys.Keys()
+	v := make([]string, len(keys))
+	for i, k := range keys {
+		v[i] = CanonicalKeyID(k)
+	}
 	return v
 }
 
 func (as *accountSigningKeys) Add() (string, error) {
-	k, err := as.data.Operator.SigningService.NewKey(nkeys.PrefixByteAccount)
+	k, err := newKeyWithAlg(as.data.Operator.SigningService, nkeys.PrefixByteAccount, as.data.Algorithm())
 	if err != nil {
 		return "", err
 	}
@@ -27,7 +45,7 @@ func (as *accountSigningKeys) Add() (string, error) {
 	}
 	as.data.AccountSigningKeys = append(as.data.AccountSigningKeys, k)
 	as.data.Operator.AddedKeys = append(as.data.Operator.AddedKeys, k)
-	return k.Public, nil
+	return k.ID, nil
 }
 
 func (as *accountSigningKeys) ListRoles() []string {
@@ -54,7 +72,7 @@ func (as *accountSigningKeys) Contains(sk string) (bool, bool) {
 }
 
 func (as *accountSigningKeys) AddScope(role string) (ScopeLimits, error) {
-	k, err := as.data.Operator.SigningService.NewKey(nkeys.PrefixByteAccount)
+	k, err := newKeyWithAlg(as.data.Operator.SigningService, nkeys.PrefixByteAccount, as.data.Algorithm())
 	if err != nil {
 		return nil, err
 	}
@@ -92,11 +110,25 @@ func (as *accountSigningKeys) GetScopeByRole(role string) ([]ScopeLimits, error)
 	return buf, nil
 }
 
-func (as *accountSigningKeys) Delete(key string) (bool, error) {
-	_, ok := as.data.Claim.SigningKeys[key]
+func (as *accountSigningKeys) deleteKey(key string, allowInUse bool) (bool, error) {
+	mapKey, _, ok := as.resolveMapKey(key)
 	if ok {
-		delete(as.data.Claim.SigningKeys, key)
-		as.data.Operator.DeletedKeys = append(as.data.Operator.DeletedKeys, key)
+		cid := CanonicalKeyID(mapKey)
+		if !allowInUse && nkeys.Algorithm(cid).IsPostQuantum() {
+			for _, u := range as.data.UserDatas {
+				if u.Claim != nil && u.Claim.Issuer == cid {
+					return false, fmt.Errorf("cannot delete post-quantum account signing key %q while user %q is issued by it; rotate or re-issue the user first", cid, u.Name())
+				}
+			}
+		}
+		delete(as.data.Claim.SigningKeys, mapKey)
+		for idx, sk := range as.data.AccountSigningKeys {
+			if sk.Matches(cid) {
+				as.data.AccountSigningKeys = append(as.data.AccountSigningKeys[:idx], as.data.AccountSigningKeys[idx+1:]...)
+				break
+			}
+		}
+		as.data.Operator.DeletedKeys = append(as.data.Operator.DeletedKeys, cid)
 		err := as.data.update()
 		if err != nil {
 			return ok, err
@@ -106,14 +138,19 @@ func (as *accountSigningKeys) Delete(key string) (bool, error) {
 	return ok, err
 }
 
+func (as *accountSigningKeys) Delete(key string) (bool, error) {
+	return as.deleteKey(key, false)
+}
+
 func (as *accountSigningKeys) Rotate(key string) (string, error) {
-	v, ok := as.data.Claim.SigningKeys[key]
+	mapKey, v, ok := as.resolveMapKey(key)
 	if ok {
-		k, err := as.data.Operator.SigningService.NewKey(nkeys.PrefixByteAccount)
+		oldID := CanonicalKeyID(mapKey)
+		k, err := newKeyWithAlg(as.data.Operator.SigningService, nkeys.PrefixByteAccount, as.data.Algorithm())
 		if err != nil {
 			return "", err
 		}
-		_, err = as.Delete(key)
+		_, err = as.deleteKey(mapKey, true)
 		if err != nil {
 			return "", err
 		}
@@ -124,18 +161,20 @@ func (as *accountSigningKeys) Rotate(key string) (string, error) {
 			scope.Key = k.Public
 			as.data.Claim.SigningKeys.AddScopedSigner(scope)
 		}
+		as.data.AccountSigningKeys = append(as.data.AccountSigningKeys, k)
+		as.data.Operator.AddedKeys = append(as.data.Operator.AddedKeys, k)
 		err = as.data.update()
 		if err != nil {
 			return "", err
 		}
 		for _, u := range as.data.UserDatas {
-			if u.Claim.Issuer == key {
+			if u.Claim.Issuer == oldID {
 				if err := u.issue(k); err != nil {
 					return "", err
 				}
 			}
 		}
-		return k.Public, nil
+		return k.ID, nil
 	}
 	return "", nil
 }

@@ -11,9 +11,17 @@ import (
 
 type KeysFn func(p nkeys.PrefixByte) (*Key, error)
 
+// KeysWithAlgFn generates a keypair for prefix p with the requested algorithm.
+type KeysWithAlgFn func(p nkeys.PrefixByte, alg nkeys.Alg) (*Key, error)
+
 type Options struct {
-	SignFn jwt.SignFn
-	KeysFn KeysFn
+	SignFn        jwt.SignFn
+	KeysFn        KeysFn
+	KeysWithAlgFn KeysWithAlgFn
+	// Algorithm overrides the default algorithm for newly created greenfield
+	// operators when no custom KeysFn/KeysWithAlgFn is used. When nil, defaults
+	// to DefaultSigningAlgorithm (AlgMLDSA44).
+	Algorithm *nkeys.Alg
 }
 
 type IssuingService interface {
@@ -21,10 +29,85 @@ type IssuingService interface {
 	NewKey(prefixByte nkeys.PrefixByte) (*Key, error)
 }
 
+// algIssuingService is an optional extension of IssuingService implemented by
+// AuthImpl to support adaptive algorithm inheritance without breaking existing
+// IssuingService mocks.
+type algIssuingService interface {
+	NewKeyWithAlg(prefixByte nkeys.PrefixByte, alg nkeys.Alg) (*Key, error)
+}
+
+func hasExternalSigner(svc IssuingService) bool {
+	if a, ok := svc.(*AuthImpl); ok && a.opts != nil && a.opts.SignFn != nil {
+		return true
+	}
+	return false
+}
+
+func isOperatorIDInUse(svc IssuingService, exclude *OperatorData, id string) bool {
+	if a, ok := svc.(*AuthImpl); ok {
+		for _, op := range a.operators {
+			if op == exclude || op.Claim == nil {
+				continue
+			}
+			if op.Claim.Subject == id || op.Claim.HasSigningKey(id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizeReturnedKey(k *Key, requireAlg *nkeys.Alg) (*Key, error) {
+	if k == nil {
+		return nil, fmt.Errorf("key generator returned nil key")
+	}
+	if k.Pair != nil {
+		if err := populateKeyFields(k); err != nil {
+			return nil, err
+		}
+		if len(k.Seed) == 0 {
+			if seed, err := k.Pair.Seed(); err == nil && len(seed) > 0 {
+				k.Seed = seed
+			}
+		}
+	} else if k.ID == "" && k.Public != "" {
+		k.ID = CanonicalKeyID(k.Public)
+	}
+	if requireAlg != nil && *requireAlg != nkeys.AlgUnknown && k.Algorithm() != *requireAlg {
+		return nil, fmt.Errorf("key generator returned %s key, expected %s", k.Algorithm().String(), requireAlg.String())
+	}
+	return k, nil
+}
+
+func newKeyWithAlg(svc IssuingService, p nkeys.PrefixByte, alg nkeys.Alg) (*Key, error) {
+	return newKeyWithAlgRequired(svc, p, alg, false)
+}
+
+func newKeyWithAlgRequired(svc IssuingService, p nkeys.PrefixByte, alg nkeys.Alg, requireExact bool) (*Key, error) {
+	var (
+		k   *Key
+		err error
+	)
+	if as, ok := svc.(algIssuingService); ok {
+		k, err = as.NewKeyWithAlg(p, alg)
+	} else {
+		k, err = svc.NewKey(p)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var req *nkeys.Alg
+	if requireExact {
+		req = &alg
+	}
+	return normalizeReturnedKey(k, req)
+}
+
 type AuthImpl struct {
-	provider  AuthProvider
-	operators []*OperatorData
-	opts      *Options
+	provider        AuthProvider
+	operators       []*OperatorData
+	opts            *Options
+	hasCustomKeysFn bool
 }
 
 func NewAuth(provider AuthProvider) (*AuthImpl, error) {
@@ -32,16 +115,16 @@ func NewAuth(provider AuthProvider) (*AuthImpl, error) {
 }
 
 func NewAuthWithOptions(provider AuthProvider, opts *Options) (*AuthImpl, error) {
-	if opts == nil {
-		opts = &Options{}
+	var cfg Options
+	if opts != nil {
+		cfg = *opts
 	}
-	// initialize default key provider
-	if opts.KeysFn == nil {
-		opts.KeysFn = KeyFor
+	hasCustomKeysFn := cfg.KeysFn != nil && reflect.ValueOf(cfg.KeysFn).Pointer() != reflect.ValueOf(KeyFor).Pointer()
+	if cfg.KeysFn == nil {
+		cfg.KeysFn = KeyFor
 	}
 
-	auth := &AuthImpl{provider: provider, opts: opts}
-	auth.provider = provider
+	auth := &AuthImpl{provider: provider, opts: &cfg, hasCustomKeysFn: hasCustomKeysFn}
 	operators, err := auth.provider.Load()
 	if err != nil {
 		return nil, err
@@ -57,6 +140,22 @@ func (a *AuthImpl) initSigningService() {
 	}
 }
 
+func (a *AuthImpl) defaultAlgFor(p nkeys.PrefixByte) nkeys.Alg {
+	if p == nkeys.PrefixByteCurve {
+		if a.opts != nil && a.opts.Algorithm != nil {
+			if *a.opts.Algorithm == nkeys.AlgEd25519 || *a.opts.Algorithm == nkeys.AlgX25519 {
+				return nkeys.AlgX25519
+			}
+			return DefaultCurveAlgorithm
+		}
+		return DefaultCurveAlgorithm
+	}
+	if a.opts != nil && a.opts.Algorithm != nil {
+		return *a.opts.Algorithm
+	}
+	return DefaultSigningAlgorithm
+}
+
 func (a *AuthImpl) Sign(c jwt.Claims, key *Key) (string, error) {
 	kp := key.Pair
 	if a.opts.SignFn != nil {
@@ -70,7 +169,28 @@ func (a *AuthImpl) Sign(c jwt.Claims, key *Key) (string, error) {
 }
 
 func (a *AuthImpl) NewKey(prefixByte nkeys.PrefixByte) (*Key, error) {
-	return a.opts.KeysFn(prefixByte)
+	return a.NewKeyWithAlg(prefixByte, a.defaultAlgFor(prefixByte))
+}
+
+func (a *AuthImpl) NewKeyWithAlg(prefixByte nkeys.PrefixByte, alg nkeys.Alg) (*Key, error) {
+	if a.opts != nil && a.opts.KeysWithAlgFn != nil {
+		k, err := a.opts.KeysWithAlgFn(prefixByte, alg)
+		if err != nil {
+			return nil, err
+		}
+		return normalizeReturnedKey(k, nil)
+	}
+	if a.hasCustomKeysFn {
+		k, err := a.opts.KeysFn(prefixByte)
+		if err != nil {
+			return nil, err
+		}
+		return normalizeReturnedKey(k, nil)
+	}
+	if alg == nkeys.AlgUnknown {
+		alg = a.defaultAlgFor(prefixByte)
+	}
+	return KeyForWithAlg(prefixByte, alg)
 }
 
 type OperatorsImpl struct {
@@ -93,6 +213,7 @@ func (a *AuthImpl) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	a.operators = v.Operators
+	a.initSigningService()
 	return nil
 }
 
@@ -109,8 +230,9 @@ func (a *OperatorsImpl) List() []Operator {
 }
 
 func (a *OperatorsImpl) Get(name string) (Operator, error) {
+	cid := CanonicalKeyID(name)
 	for _, o := range a.auth.operators {
-		if o.EntityName == name || o.Subject() == name {
+		if o.EntityName == name || o.Subject() == cid || o.Key.Matches(name) {
 			return o, nil
 		}
 	}
@@ -118,27 +240,36 @@ func (a *OperatorsImpl) Get(name string) (Operator, error) {
 }
 
 func (a *OperatorsImpl) Add(name string) (Operator, error) {
+	return a.add(name, a.auth.defaultAlgFor(nkeys.PrefixByteOperator), false)
+}
+
+func (a *OperatorsImpl) AddWithAlg(name string, alg nkeys.Alg) (Operator, error) {
+	return a.add(name, alg, true)
+}
+
+func (a *OperatorsImpl) add(name string, alg nkeys.Alg, requireExact bool) (Operator, error) {
 	var err error
 	data := &OperatorData{SigningService: a.auth}
 	data.EntityName = name
-	data.Key, err = data.SigningService.NewKey(nkeys.PrefixByteOperator)
+	data.Key, err = newKeyWithAlgRequired(data.SigningService, nkeys.PrefixByteOperator, alg, requireExact)
 	if err != nil {
 		return nil, err
 	}
 	data.Claim = jwt.NewOperatorClaims(data.Key.Public)
 	data.Claim.Name = name
 
-	a.auth.operators = append(a.auth.operators, data)
 	if err := data.update(); err != nil {
 		return nil, err
 	}
+	a.auth.operators = append(a.auth.operators, data)
 	return data, nil
 }
 
 func (a *OperatorsImpl) Delete(name string) error {
+	cid := CanonicalKeyID(name)
 	idx := -1
 	for i, op := range a.auth.operators {
-		if op.EntityName == name || op.Subject() == name {
+		if op.EntityName == name || op.Subject() == cid || op.Key.Matches(name) {
 			idx = i
 			break
 		}
@@ -156,20 +287,18 @@ func (a *OperatorsImpl) Import(token []byte, keys []string) (Operator, error) {
 		return nil, err
 	}
 
-	// we require all the keys? - new NGS will not allow you to
-	// edit configs via CLI, so this is not a problem?
 	m := make(map[string]*Key, len(keys))
 	for i, k := range keys {
 		key, err := KeyFrom(k, nkeys.PrefixByteOperator, nkeys.PrefixByteSeed)
 		if err != nil {
 			return nil, fmt.Errorf("invalid seed at %d: %w", i, err)
 		}
-		if key.Public != claim.Subject && !claim.SigningKeys.Contains(key.Public) {
-			return nil, fmt.Errorf("invalid seed %s: is not referenced by the operator", k)
+		if key.ID != claim.Subject && !claim.HasSigningKey(key.ID) {
+			return nil, fmt.Errorf("invalid seed at %d (%s): is not referenced by the operator", i, key.ID)
 		}
-		m[key.Public] = key
+		m[key.ID] = key
 	}
-	if len(keys) != len(claim.SigningKeys)+1 {
+	if len(m) != len(claim.SigningKeys)+1 {
 		return nil, fmt.Errorf("not all keys are provided: %d", len(keys))
 	}
 
@@ -182,16 +311,17 @@ func (a *OperatorsImpl) Import(token []byte, keys []string) (Operator, error) {
 		return nil, fmt.Errorf("%s was not provided", claim.Subject)
 	}
 	for _, k := range claim.SigningKeys {
-		key, ok := m[k]
+		kid := CanonicalKeyID(k)
+		key, ok := m[kid]
 		if !ok {
-			return nil, fmt.Errorf("%s was not provided", k)
+			return nil, fmt.Errorf("%s was not provided", kid)
 		}
 		data.OperatorSigningKeys = append(data.OperatorSigningKeys, key)
 	}
-	a.auth.operators = append(a.auth.operators, data)
 	if err := data.update(); err != nil {
 		return nil, err
 	}
+	a.auth.operators = append(a.auth.operators, data)
 	return data, nil
 }
 

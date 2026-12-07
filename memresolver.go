@@ -28,11 +28,13 @@ import (
 )
 
 type MemResolverConfigBuilder struct {
-	operator   string
-	claims     map[string]string
-	pubToName  map[string]string
-	dir        string
-	sysAccount string
+	operator        string
+	operatorClaim   *jwt.OperatorClaims
+	pendingAccounts []string
+	claims          map[string]string
+	pubToName       map[string]string
+	dir             string
+	sysAccount      string
 }
 
 func NewMemResolverConfigBuilder() *MemResolverConfigBuilder {
@@ -48,32 +50,57 @@ func (cb *MemResolverConfigBuilder) SetOutputDir(fp string) error {
 }
 
 func (cb *MemResolverConfigBuilder) SetSystemAccount(id string) error {
-	cb.sysAccount = id
+	cb.sysAccount = CanonicalKeyID(id)
+	return nil
+}
+
+func (cb *MemResolverConfigBuilder) addAccountToken(token string) error {
+	var resolver jwt.KeyResolver
+	if cb.operatorClaim != nil {
+		resolver = cb.operatorClaim.ResolveKey
+	}
+	ac, err := DecodeAccountClaimsWithResolver(token, resolver)
+	if err != nil {
+		return err
+	}
+	cb.claims[ac.Subject] = token
+	cb.pubToName[ac.Subject] = ac.Name
 	return nil
 }
 
 func (cb *MemResolverConfigBuilder) Add(rawClaim []byte) error {
-	token := string(rawClaim)
-	gc, err := jwt.DecodeGeneric(token)
+	token := strings.TrimSpace(string(rawClaim))
+	ut, err := jwt.ParseUnverified(token)
 	if err != nil {
 		return err
 	}
-	switch gc.ClaimType() {
+	switch ut.Type() {
 	case jwt.OperatorClaim:
 		oc, err := jwt.DecodeOperatorClaims(token)
 		if err != nil {
 			return err
 		}
 		cb.operator = token
+		cb.operatorClaim = oc
 		cb.pubToName[oc.Subject] = oc.Name
 		cb.pubToName["__OPERATOR__"] = oc.Subject
+		if len(cb.pendingAccounts) > 0 {
+			for len(cb.pendingAccounts) > 0 {
+				tok := cb.pendingAccounts[0]
+				if err := cb.addAccountToken(tok); err != nil {
+					return err
+				}
+				cb.pendingAccounts = cb.pendingAccounts[1:]
+			}
+		}
 	case jwt.AccountClaim:
-		ac, err := jwt.DecodeAccountClaims(token)
-		if err != nil {
+		if err := cb.addAccountToken(token); err != nil {
+			if cb.operatorClaim == nil && errors.Is(err, jwt.ErrIssuerKeyRequired) {
+				cb.pendingAccounts = append(cb.pendingAccounts, token)
+				return nil
+			}
 			return err
 		}
-		cb.claims[ac.Subject] = token
-		cb.pubToName[ac.Subject] = ac.Name
 	}
 	return nil
 }
@@ -84,6 +111,9 @@ func (cb *MemResolverConfigBuilder) GenerateConfig() ([]byte, error) {
 	opk := cb.pubToName["__OPERATOR__"]
 	if opk == "" {
 		return nil, errors.New("operator is not set")
+	}
+	if len(cb.pendingAccounts) > 0 {
+		return nil, fmt.Errorf("%w: pending post-quantum accounts could not be verified", jwt.ErrIssuerKeyRequired)
 	}
 	buf.WriteString(fmt.Sprintf("// Operator %q\n", cb.pubToName[opk]))
 	buf.WriteString(fmt.Sprintf("operator: %s\n\n", cb.operator))
@@ -128,6 +158,9 @@ func (cb *MemResolverConfigBuilder) GenerateDir() ([]byte, error) {
 	opk := cb.pubToName["__OPERATOR__"]
 	if opk == "" {
 		return nil, errors.New("operator is not set")
+	}
+	if len(cb.pendingAccounts) > 0 {
+		return nil, fmt.Errorf("%w: pending post-quantum accounts could not be verified", jwt.ErrIssuerKeyRequired)
 	}
 
 	fn, err := cb.writeFile(cb.dir, cb.pubToName[opk], cb.operator)

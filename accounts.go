@@ -3,17 +3,41 @@ package authb
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nkeys"
 )
 
 func NewAccountFromJWT(token string) (Account, error) {
-	ac, err := jwt.DecodeAccountClaims(token)
+	return NewAccountFromJWTWithResolver(token, nil)
+}
+
+// NewAccountFromJWTWithKey decodes and verifies a read-only Account from token
+// using the issuer's full public key (required for post-quantum accounts).
+func NewAccountFromJWTWithKey(token string, issuerPubKey string) (Account, error) {
+	ac, err := jwt.DecodeWithKey(token, issuerPubKey)
 	if err != nil {
 		return nil, err
 	}
+	acc, ok := ac.(*jwt.AccountClaims)
+	if !ok {
+		return nil, errors.New("not account claim")
+	}
+	return newReadOnlyAccount(acc, token), nil
+}
 
+// NewAccountFromJWTWithResolver decodes and verifies a read-only Account from
+// token using resolver to look up post-quantum issuer keys.
+func NewAccountFromJWTWithResolver(token string, resolver jwt.KeyResolver) (Account, error) {
+	ac, err := DecodeAccountClaimsWithResolver(token, resolver)
+	if err != nil {
+		return nil, err
+	}
+	return newReadOnlyAccount(ac, token), nil
+}
+
+func newReadOnlyAccount(ac *jwt.AccountClaims, token string) Account {
 	return &AccountData{
 		Claim: ac,
 		BaseData: BaseData{
@@ -22,11 +46,48 @@ func NewAccountFromJWT(token string) (Account, error) {
 			Token:      token,
 			readOnly:   true,
 		},
-	}, nil
+	}
 }
 
 func (a *AccountData) Name() string {
 	return a.EntityName
+}
+
+func (a *AccountData) Algorithm() nkeys.Alg {
+	if a.Key != nil {
+		return a.Key.Algorithm()
+	}
+	if a.Claim != nil {
+		return nkeys.Algorithm(a.Claim.Subject)
+	}
+	return nkeys.AlgUnknown
+}
+
+func (a *AccountData) Predecessors() []jwt.AccountPredecessor {
+	if a.Claim == nil || len(a.Claim.Predecessors) == 0 {
+		return nil
+	}
+	out := make([]jwt.AccountPredecessor, len(a.Claim.Predecessors))
+	copy(out, a.Claim.Predecessors)
+	return out
+}
+
+func (a *AccountData) resolveKey(issuerID string) (string, bool) {
+	if a == nil || issuerID == "" {
+		return "", false
+	}
+	if pub, ok := resolveAccountKey(a.Claim, issuerID); ok {
+		return pub, true
+	}
+	if a.Key != nil && a.Key.Matches(issuerID) {
+		return a.Key.Public, true
+	}
+	for _, sk := range a.AccountSigningKeys {
+		if sk.Matches(issuerID) {
+			return sk.Public, true
+		}
+	}
+	return "", false
 }
 
 func (a *AccountData) issue(key *Key) error {
@@ -39,7 +100,16 @@ func (a *AccountData) issue(key *Key) error {
 	if err != nil {
 		return err
 	}
-	claim, err := jwt.DecodeAccountClaims(token)
+	resolver := func(issuerID string) (string, bool) {
+		if key != nil && key.Matches(issuerID) {
+			return key.Public, true
+		}
+		if a.Operator != nil {
+			return a.Operator.resolveKey(issuerID)
+		}
+		return "", false
+	}
+	claim, err := DecodeAccountClaimsWithResolver(token, resolver)
 	if err != nil {
 		return err
 	}
@@ -63,16 +133,17 @@ func (a *AccountData) Issuer() string {
 
 func (a *AccountData) SetIssuer(issuer string) error {
 	if issuer != "" {
-		_, err := KeyFrom(issuer, nkeys.PrefixByteOperator)
+		var err error
+		issuer, err = CanonicalIDFor(issuer, nkeys.PrefixByteOperator)
 		if err != nil {
 			return err
 		}
 	}
 
-	found := issuer == "" || a.Operator.Key.Public == issuer
+	found := issuer == "" || a.Operator.Key.Matches(issuer)
 	if !found {
 		for i := 0; i < len(a.Operator.OperatorSigningKeys); i++ {
-			if a.Operator.OperatorSigningKeys[i].Public == issuer {
+			if a.Operator.OperatorSigningKeys[i].Matches(issuer) {
 				found = true
 				break
 			}
@@ -97,14 +168,14 @@ func (a *AccountData) update() error {
 		return vr.Errors()[0]
 	}
 	if a.Claim.Issuer == "" {
-		a.Claim.Issuer = a.Operator.Key.Public
+		a.Claim.Issuer = a.Operator.Key.ID
 	}
 
-	if a.Claim.Issuer == a.Operator.Key.Public {
+	if a.Operator.Key.Matches(a.Claim.Issuer) {
 		return a.issue(a.Operator.Key)
 	}
 	for i := 0; i < len(a.Operator.OperatorSigningKeys); i++ {
-		if a.Claim.Issuer == a.Operator.OperatorSigningKeys[i].Public {
+		if a.Operator.OperatorSigningKeys[i].Matches(a.Claim.Issuer) {
 			return a.issue(a.Operator.OperatorSigningKeys[i])
 		}
 	}
@@ -159,11 +230,11 @@ func (a *AccountData) Users() Users {
 }
 
 func (a *AccountData) getKey(key string) (*Key, bool, error) {
-	if key == a.Key.Public {
+	if a.Key.Matches(key) {
 		return a.Key, false, nil
 	}
 	for _, k := range a.AccountSigningKeys {
-		if k.Public == key {
+		if k.Matches(key) {
 			return k, true, nil
 		}
 	}
@@ -185,11 +256,11 @@ func (a *AccountData) SetExternalAuthorizationUser(users []interface{}, accounts
 		for _, u := range users {
 			switch v := u.(type) {
 			case string:
-				k, err := KeyFrom(v, nkeys.PrefixByteUser)
+				id, err := CanonicalIDFor(v, nkeys.PrefixByteUser)
 				if err != nil {
 					return err
 				}
-				ukeys = append(ukeys, k.Public)
+				ukeys = append(ukeys, id)
 			case User:
 				ukeys = append(ukeys, v.Subject())
 			default:
@@ -199,16 +270,15 @@ func (a *AccountData) SetExternalAuthorizationUser(users []interface{}, accounts
 		a.Claim.Authorization.AuthUsers = ukeys
 
 		var akeys []string
-		for _, a := range accounts {
-			switch v := a.(type) {
+		for _, acc := range accounts {
+			switch v := acc.(type) {
 			case string:
 				if v != "*" {
 					var err error
-					k, err := KeyFrom(v, nkeys.PrefixByteAccount)
+					v, err = CanonicalIDFor(v, nkeys.PrefixByteAccount)
 					if err != nil {
 						return err
 					}
-					v = k.Public
 				}
 				akeys = append(akeys, v)
 			case Account:
@@ -243,19 +313,19 @@ func (a *AccountData) IssueAuthorizationResponse(claim *jwt.AuthorizationRespons
 
 func (a *AccountData) IssueClaim(claim jwt.Claims, key string) (string, error) {
 	if key == "" {
-		key = a.Key.Public
+		key = a.Key.ID
 	}
-	k, _, err := a.getKey(key)
+	k, signingKey, err := a.getKey(key)
 	if err != nil {
 		return "", err
 	}
-	_, scoped := a.ScopedSigningKeys().Contains(key)
+	_, scoped := a.ScopedSigningKeys().Contains(k.ID)
 
 	switch c := claim.(type) {
 	case *jwt.OperatorClaims:
 		return "", errors.New("accounts cannot issue operator claims")
 	case *jwt.AccountClaims:
-		if c.Subject != k.Public {
+		if !k.Matches(c.Subject) {
 			return "", errors.New("accounts can only self-sign")
 		}
 	case *jwt.UserClaims:
@@ -263,13 +333,19 @@ func (a *AccountData) IssueClaim(claim jwt.Claims, key string) (string, error) {
 			// cannot have any sort of permission
 			c.UserPermissionLimits = jwt.UserPermissionLimits{}
 		}
-		c.IssuerAccount = a.Key.Public
+		if signingKey {
+			c.IssuerAccount = a.Key.ID
+		} else {
+			c.IssuerAccount = ""
+		}
 	case *jwt.AuthorizationResponseClaims:
 		if scoped {
 			return "", fmt.Errorf("scoped keys can only issue user claims")
 		}
-		if key != a.Key.Public {
-			c.IssuerAccount = a.Key.Public
+		if signingKey {
+			c.IssuerAccount = a.Key.ID
+		} else {
+			c.IssuerAccount = ""
 		}
 	case *jwt.AuthorizationRequestClaims:
 		return "", errors.New("accounts cannot issue authorization request claims")
@@ -279,6 +355,286 @@ func (a *AccountData) IssueClaim(claim jwt.Claims, key string) (string, error) {
 		}
 	}
 	return a.Operator.SigningService.Sign(claim, k)
+}
+
+func (a *AccountData) Rollover(opts AccountRolloverOptions) error {
+	if a.BaseData.readOnly {
+		return fmt.Errorf("account is read-only")
+	}
+	if a.Operator == nil || a.Operator.Claim == nil || a.Operator.Key == nil {
+		return errors.New("account operator is not available")
+	}
+	if !nkeys.Algorithm(a.Operator.Claim.Subject).IsPostQuantum() {
+		return errors.New("post-quantum account rollover requires a post-quantum operator")
+	}
+	if len(a.Claim.Predecessors) >= jwt.MaxPredecessorChain {
+		return fmt.Errorf("account %q has reached the maximum predecessor chain length (%d)", a.Name(), jwt.MaxPredecessorChain)
+	}
+	if a.Key == nil || a.Key.Pair == nil {
+		return errors.New("outgoing account key is missing")
+	}
+	extSigner := hasExternalSigner(a.Operator.SigningService)
+	if !extSigner && len(a.Key.Seed) == 0 {
+		if seed, err := a.Key.Pair.Seed(); err != nil || len(seed) == 0 {
+			return errors.New("outgoing account private seed is required to sign succession consent")
+		} else {
+			a.Key.Seed = seed
+		}
+	}
+
+	convertToSK := true
+	if opts.ConvertToSigningKey != nil {
+		convertToSK = *opts.ConvertToSigningKey
+	}
+	if convertToSK {
+		if scope, ok := a.Claim.SigningKeys.GetScope(a.Claim.Subject); ok && scope != nil {
+			return fmt.Errorf("outgoing account key %q is registered as a scoped signing key and cannot be a predecessor", a.Claim.Subject)
+		}
+	}
+
+	// Resolve operator signer (must be PQ).
+	var opSigner *Key
+	if a.Claim.Issuer == "" || a.Operator.Key.Matches(a.Claim.Issuer) {
+		opSigner = a.Operator.Key
+	} else {
+		for _, sk := range a.Operator.OperatorSigningKeys {
+			if sk.Matches(a.Claim.Issuer) {
+				opSigner = sk
+				break
+			}
+		}
+	}
+	if opSigner == nil || !opSigner.Algorithm().IsPostQuantum() {
+		// Fall back to operator primary key if the account was previously signed by a classical signing key.
+		if a.Operator.Key.Algorithm().IsPostQuantum() && !a.Operator.Claim.StrictSigningKeyUsage {
+			opSigner = a.Operator.Key
+		} else {
+			for _, sk := range a.Operator.OperatorSigningKeys {
+				if sk.Algorithm().IsPostQuantum() {
+					opSigner = sk
+					break
+				}
+			}
+		}
+	}
+	if opSigner == nil || !opSigner.Algorithm().IsPostQuantum() {
+		return errors.New("account rollover requires a post-quantum operator signing key")
+	}
+
+	// Resolve or generate new PQ successor account key.
+	var newKey *Key
+	if opts.NewKey != nil {
+		if opts.NewKey.Pair == nil {
+			return errors.New("new account key must include a valid keypair")
+		}
+		normalized, err := KeyFromNkey(opts.NewKey.Pair, nkeys.PrefixByteAccount)
+		if err != nil {
+			return fmt.Errorf("new key is not a valid account key: %w", err)
+		}
+		if len(normalized.Seed) == 0 && len(opts.NewKey.Seed) > 0 {
+			normalized.Seed = opts.NewKey.Seed
+		}
+		if !normalized.Algorithm().IsPostQuantum() {
+			return errors.New("new account key must use a post-quantum algorithm (ML-DSA)")
+		}
+		if !extSigner && len(normalized.Seed) == 0 {
+			return errors.New("new account key must include a private seed")
+		}
+		newKey = normalized
+	} else {
+		alg := DefaultSigningAlgorithm
+		if cur := a.Algorithm(); cur.IsPostQuantum() {
+			alg = cur
+		}
+		requireExact := false
+		if opts.Algorithm != nil {
+			alg = *opts.Algorithm
+			requireExact = true
+		}
+		if !alg.IsPostQuantum() {
+			return fmt.Errorf("account rollover target algorithm must be post-quantum (ML-DSA), got %q", alg.String())
+		}
+		var err error
+		newKey, err = newKeyWithAlgRequired(a.Operator.SigningService, nkeys.PrefixByteAccount, alg, requireExact)
+		if err != nil {
+			return err
+		}
+		if !newKey.Algorithm().IsPostQuantum() {
+			return fmt.Errorf("generated successor account key must be post-quantum (ML-DSA), got %q", newKey.Algorithm().String())
+		}
+	}
+
+	if a.Claim.HasAccountID(newKey.ID) {
+		return errors.New("new account key must differ from the current account key and all predecessors")
+	}
+	if a.Claim.SigningKeys.Contains(newKey.ID) {
+		return fmt.Errorf("new account key %q is already a signing key of account %q", newKey.ID, a.Name())
+	}
+	for _, other := range a.Operator.AccountDatas {
+		if other == a || other.Claim == nil {
+			continue
+		}
+		if other.Claim.HasAccountID(newKey.ID) || other.Claim.SigningKeys.Contains(newKey.ID) {
+			return fmt.Errorf("new account key %q is already in use by account %q", newKey.ID, other.Name())
+		}
+	}
+
+	now := time.Now().UTC().Unix()
+	consentExp := opts.ConsentExpiresAt
+	if consentExp == 0 {
+		dur := opts.ConsentExpires
+		if dur == 0 {
+			dur = 30 * 24 * time.Hour
+		}
+		if dur <= 0 {
+			return errors.New("succession consent expiry must be in the future")
+		}
+		consentExp = now + int64(dur.Seconds())
+	}
+	if consentExp <= now {
+		return errors.New("succession consent expiry must be in the future")
+	}
+
+	authExp := opts.AuthExpiresAt
+	if authExp == 0 && opts.AuthExpires != 0 {
+		if opts.AuthExpires <= 0 {
+			return errors.New("auth expiry must be in the future")
+		}
+		authExp = now + int64(opts.AuthExpires.Seconds())
+	}
+	if authExp > 0 && authExp <= now {
+		return errors.New("auth expiry must be in the future")
+	}
+
+	audience := a.Operator.Claim.Subject
+	if opts.Audience != "" {
+		var err error
+		audience, err = CanonicalIDFor(opts.Audience, nkeys.PrefixByteOperator)
+		if err != nil {
+			return fmt.Errorf("invalid audience %q: %w", opts.Audience, err)
+		}
+	}
+
+	linkedAt := now
+	if len(a.Claim.Predecessors) > 0 {
+		if last := a.Claim.Predecessors[len(a.Claim.Predecessors)-1].LinkedAt; linkedAt < last {
+			linkedAt = last
+		}
+	}
+	if linkedAt >= consentExp {
+		return errors.New("succession consent expiry must be after linked_at")
+	}
+	if authExp > 0 && linkedAt >= authExp {
+		return errors.New("auth expiry must be after linked_at")
+	}
+
+	// If rolling the system account, verify operator primary key can sign before mutating.
+	isSys := a.Operator.Claim.SystemAccount == a.Claim.Subject
+	if isSys && a.Operator.BaseData.readOnly {
+		return errors.New("cannot roll system account when operator is read-only")
+	}
+
+	oldKey := a.Key
+	oldID := a.Claim.Subject
+
+	// Sign SuccessionClaims consent token with the outgoing account principal key.
+	sc := jwt.NewSuccessionClaims(newKey.ID)
+	sc.Audience = audience
+	sc.Expires = consentExp
+	consentToken, err := a.Operator.SigningService.Sign(sc, oldKey)
+	if err != nil {
+		return fmt.Errorf("failed to sign succession consent token: %w", err)
+	}
+
+	// Snapshot prior state so any encoding/validation/operator/user failure rolls back atomically.
+	origClaim := *a.Claim
+	origPreds := append([]jwt.AccountPredecessor(nil), a.Claim.Predecessors...)
+	origSKs := make(jwt.SigningKeys, len(a.Claim.SigningKeys))
+	for k, v := range a.Claim.SigningKeys {
+		origSKs[k] = v
+	}
+	origAccSKs := append([]*Key(nil), a.AccountSigningKeys...)
+	origToken := a.Token
+	origModified := a.Modified
+	origSysAcc := a.Operator.Claim.SystemAccount
+
+	type userSnapshot struct {
+		u        *UserData
+		claim    *jwt.UserClaims
+		token    string
+		modified bool
+	}
+	var userSnapshots []userSnapshot
+
+	rollback := func() {
+		for _, s := range userSnapshots {
+			s.u.Claim = s.claim
+			s.u.Token = s.token
+			s.u.Modified = s.modified
+		}
+		a.Key = oldKey
+		*a.Claim = origClaim
+		a.Claim.Predecessors = origPreds
+		a.Claim.SigningKeys = origSKs
+		a.AccountSigningKeys = origAccSKs
+		a.Token = origToken
+		a.Modified = origModified
+		a.Operator.Claim.SystemAccount = origSysAcc
+	}
+
+	a.Claim.Predecessors = append(a.Claim.Predecessors, jwt.AccountPredecessor{
+		Account:     oldID,
+		Token:       consentToken,
+		LinkedAt:    linkedAt,
+		AuthExpires: authExp,
+	})
+	if convertToSK {
+		a.Claim.SigningKeys.Add(oldKey.Public)
+		a.AccountSigningKeys = append(a.AccountSigningKeys, oldKey)
+	}
+	a.Claim.Subject = newKey.ID
+	a.Claim.PublicKey = newKey.Public
+	a.Claim.Issuer = opSigner.ID
+	a.Key = newKey
+
+	if err := a.issue(opSigner); err != nil {
+		rollback()
+		return err
+	}
+
+	// When not retaining the outgoing principal key as a signing key, re-issue any
+	// users directly signed by oldID with the new account key so they remain valid.
+	if !convertToSK {
+		for _, u := range a.UserDatas {
+			if u.Claim != nil && u.Claim.Issuer == oldID && u.Claim.IssuerAccount == "" {
+				userSnapshots = append(userSnapshots, userSnapshot{
+					u:        u,
+					claim:    u.Claim,
+					token:    u.Token,
+					modified: u.Modified,
+				})
+				if err := u.issue(newKey); err != nil {
+					rollback()
+					return fmt.Errorf("failed to re-issue user %q with new account key: %w", u.Name(), err)
+				}
+			}
+		}
+	}
+
+	if isSys {
+		a.Operator.Claim.SystemAccount = newKey.ID
+		if err := a.Operator.update(); err != nil {
+			rollback()
+			return fmt.Errorf("failed updating operator system_account: %w", err)
+		}
+	}
+
+	a.Operator.AddedKeys = append(a.Operator.AddedKeys, newKey)
+	a.ReplacedSubjects = append(a.ReplacedSubjects, oldID)
+	if !convertToSK {
+		a.Operator.DeletedKeys = append(a.Operator.DeletedKeys, oldID)
+	}
+	return nil
 }
 
 type exports struct {
@@ -416,11 +772,11 @@ func (a *AccountData) addImport(in *jwt.Import) error {
 	if in.Subject == "" {
 		return errors.New("export subject is not specified")
 	}
-	ak, err := KeyFrom(in.Account, nkeys.PrefixByteAccount)
+	ak, err := CanonicalIDFor(in.Account, nkeys.PrefixByteAccount)
 	if err != nil {
 		return err
 	}
-	in.Account = ak.Public
+	in.Account = ak
 	a.Claim.Imports = append(a.Claim.Imports, in)
 	return nil
 }
@@ -435,14 +791,14 @@ func (a *AccountData) newExport(name string, subject string, kind jwt.ExportType
 }
 
 func (a *AccountData) newImport(name string, account string, subject string, kind jwt.ExportType) error {
-	k, err := KeyFrom(account, nkeys.PrefixByteAccount)
+	ak, err := CanonicalIDFor(account, nkeys.PrefixByteAccount)
 	if err != nil {
 		return err
 	}
 	ii := &jwt.Import{
 		Name:    name,
 		Subject: jwt.Subject(subject),
-		Account: k.Public,
+		Account: ak,
 		Type:    kind,
 	}
 	return a.addImport(ii)

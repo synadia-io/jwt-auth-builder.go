@@ -10,7 +10,19 @@ type UsersImpl struct {
 }
 
 func (a *UsersImpl) Add(name string, key string) (User, error) {
-	uk, err := a.accountData.Operator.SigningService.NewKey(nkeys.PrefixByteUser)
+	signerKey := key
+	if signerKey == "" {
+		signerKey = a.accountData.Key.ID
+	}
+	k, _, err := a.accountData.getKey(signerKey)
+	if err != nil {
+		return nil, err
+	}
+	alg := k.Algorithm()
+	if alg == nkeys.AlgUnknown {
+		alg = a.accountData.Algorithm()
+	}
+	uk, err := newKeyWithAlg(a.accountData.Operator.SigningService, nkeys.PrefixByteUser, alg)
 	if err != nil {
 		return nil, err
 	}
@@ -19,18 +31,22 @@ func (a *UsersImpl) Add(name string, key string) (User, error) {
 
 func (a *UsersImpl) ImportEphemeral(c *jwt.UserClaims, key string) (User, error) {
 	if key == "" {
-		key = a.accountData.Key.Public
+		key = a.accountData.Key.ID
 	}
 	k, signingKey, err := a.accountData.getKey(key)
 	if err != nil {
 		return nil, err
 	}
 
-	id, err := KeyFrom(c.Subject, nkeys.PrefixByteUser)
+	subPub := c.SubjectPublicKey()
+	if subPub == "" {
+		subPub = c.Subject
+	}
+	id, err := KeyFrom(subPub, nkeys.PrefixByteUser)
 	if err != nil {
 		return nil, err
 	}
-	ok, scoped := a.accountData.ScopedSigningKeys().Contains(key)
+	ok, scoped := a.accountData.ScopedSigningKeys().Contains(k.ID)
 
 	d := &UserData{
 		BaseData:    BaseData{EntityName: c.Name, Key: id, Modified: true},
@@ -41,7 +57,7 @@ func (a *UsersImpl) ImportEphemeral(c *jwt.UserClaims, key string) (User, error)
 	}
 	d.Claim.Name = c.Name
 	if signingKey {
-		d.Claim.IssuerAccount = a.accountData.Key.Public
+		d.Claim.IssuerAccount = a.accountData.Key.ID
 	}
 	if scoped {
 		d.Claim.UserPermissionLimits = jwt.UserPermissionLimits{}
@@ -56,14 +72,14 @@ func (a *UsersImpl) ImportEphemeral(c *jwt.UserClaims, key string) (User, error)
 
 func (a *UsersImpl) add(name string, key string, uk *Key) (User, error) {
 	if key == "" {
-		key = a.accountData.Key.Public
+		key = a.accountData.Key.ID
 	}
 	k, signingKey, err := a.accountData.getKey(key)
 	if err != nil {
 		return nil, err
 	}
 	// scope will be nil if just a signing key
-	ok, scoped := a.accountData.ScopedSigningKeys().Contains(key)
+	ok, scoped := a.accountData.ScopedSigningKeys().Contains(k.ID)
 
 	d := &UserData{
 		BaseData:    BaseData{EntityName: name, Key: uk, Modified: true},
@@ -74,7 +90,7 @@ func (a *UsersImpl) add(name string, key string, uk *Key) (User, error) {
 	}
 	d.Claim.Name = name
 	if signingKey {
-		d.Claim.IssuerAccount = a.accountData.Key.Public
+		d.Claim.IssuerAccount = a.accountData.Key.ID
 	}
 	if scoped {
 		d.Claim.UserPermissionLimits = jwt.UserPermissionLimits{}
@@ -100,8 +116,9 @@ func (a *UsersImpl) AddWithIdentity(name string, key string, id string) (User, e
 }
 
 func (a *UsersImpl) Get(name string) (User, error) {
+	cid := CanonicalKeyID(name)
 	for _, u := range a.accountData.UserDatas {
-		if u.EntityName == name || u.Claim.Subject == name {
+		if u.EntityName == name || u.Claim.Subject == cid || u.Key.Matches(name) {
 			return u, nil
 		}
 	}
@@ -117,11 +134,13 @@ func (a *UsersImpl) List() []User {
 }
 
 func (a *UsersImpl) Delete(name string) error {
+	cid := CanonicalKeyID(name)
 	for idx, u := range a.accountData.UserDatas {
-		if u.EntityName == name || u.Claim.Subject == name {
+		if u.EntityName == name || u.Claim.Subject == cid || u.Key.Matches(name) {
 			a.accountData.DeletedUsers = append(a.accountData.DeletedUsers, u)
 			a.accountData.UserDatas = append(a.accountData.UserDatas[:idx], a.accountData.UserDatas[idx+1:]...)
-			a.accountData.Operator.DeletedKeys = append(a.accountData.Operator.DeletedKeys, u.Key.Public)
+			a.accountData.Operator.DeletedKeys = append(a.accountData.Operator.DeletedKeys, u.Key.ID)
+			return nil
 		}
 	}
 	return nil

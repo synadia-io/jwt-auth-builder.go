@@ -177,11 +177,11 @@ func (p *KvProvider) GetChildren(prefix string) (map[string][]byte, error) {
 
 	m := make(map[string][]byte)
 	for _, e := range entries {
+		n := e.Key()[len(prefix)+1:]
 		if e.Operation() != jetstream.KeyValuePut {
-			delete(m, e.Key())
+			delete(m, n)
 			continue
 		} else {
-			n := e.Key()[len(prefix)+1:]
 			m[n] = e.Value()
 		}
 	}
@@ -255,7 +255,7 @@ func (p *KvProvider) LoadAccounts(od *ab.OperatorData) error {
 				Token: string(v),
 			},
 		}
-		ac, err := jwt.DecodeAccountClaims(a.Token)
+		ac, err := ab.DecodeAccountClaimsWithResolver(a.Token, od.Claim.ResolveKey)
 		if err != nil {
 			return err
 		}
@@ -292,7 +292,7 @@ func (p *KvProvider) LoadUsers(ad *ab.AccountData) error {
 				Token: string(v),
 			},
 		}
-		uc, err := jwt.DecodeUserClaims(u.Token)
+		uc, err := ab.DecodeUserClaimsForAccount(u.Token, ad.Claim)
 		if err != nil {
 			return err
 		}
@@ -300,6 +300,7 @@ func (p *KvProvider) LoadUsers(ad *ab.AccountData) error {
 		u.Modified = false
 		u.Loaded = u.Claim.IssuedAt
 		u.EntityName = u.Claim.Name
+		u.RejectEdits = u.IsScoped()
 		u.Key, err = p.GetKey(u.Claim.Subject)
 		if err != nil {
 			return err
@@ -311,7 +312,8 @@ func (p *KvProvider) LoadUsers(ad *ab.AccountData) error {
 }
 
 func (p *KvProvider) GetKey(pk string) (*ab.Key, error) {
-	e, err := p.Kv.Get(context.Background(), fmt.Sprintf("keys.%s", pk))
+	id := ab.CanonicalKeyID(pk)
+	e, err := p.Kv.Get(context.Background(), fmt.Sprintf("keys.%s", id))
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +336,18 @@ func (p *KvProvider) GetKey(pk string) (*ab.Key, error) {
 }
 
 func (p *KvProvider) PutKey(key *ab.Key) error {
+	if key == nil {
+		return errors.New("cannot store nil key")
+	}
 	v := key.Seed
+	if len(v) == 0 && key.Pair != nil {
+		if seed, err := key.Pair.Seed(); err == nil {
+			v = seed
+		}
+	}
+	if len(v) == 0 {
+		return errors.New("cannot store key without private seed")
+	}
 	if p.EncryptKey != nil {
 		pk, err := p.EncryptKey.PublicKey()
 		if err != nil {
@@ -345,12 +358,25 @@ func (p *KvProvider) PutKey(key *ab.Key) error {
 			return err
 		}
 	}
-	_, err := p.Kv.Put(context.Background(), fmt.Sprintf("keys.%s", key.Public), v)
+	id := key.ID
+	if id == "" {
+		id = ab.CanonicalKeyID(key.Public)
+	}
+	_, err := p.Kv.Put(context.Background(), fmt.Sprintf("keys.%s", id), v)
 	return err
 }
 
 func (p *KvProvider) DeleteKey(key string) error {
-	return p.Kv.Delete(context.Background(), fmt.Sprintf("keys.%s", key))
+	id := ab.CanonicalKeyID(key)
+	return p.Kv.Delete(context.Background(), fmt.Sprintf("keys.%s", id))
+}
+
+func (p *KvProvider) deleteEntryIfExists(kvKey string) error {
+	err := p.Kv.Delete(context.Background(), kvKey)
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return err
+	}
+	return nil
 }
 
 func (p *KvProvider) Store(operators []*ab.OperatorData) error {
@@ -359,7 +385,20 @@ func (p *KvProvider) Store(operators []*ab.OperatorData) error {
 			return err
 		}
 
+		if len(o.ReplacedSubjects) > 0 {
+			for _, a := range o.AccountDatas {
+				a.Modified = true
+			}
+		}
+
 		for _, a := range o.AccountDatas {
+			if len(a.ReplacedSubjects) > 0 {
+				for _, u := range a.UserDatas {
+					if !u.Ephemeral {
+						u.Modified = true
+					}
+				}
+			}
 			if err := p.StoreAccount(a); err != nil {
 				return err
 			}
@@ -372,44 +411,133 @@ func (p *KvProvider) Store(operators []*ab.OperatorData) error {
 				}
 			}
 			for _, u := range a.DeletedUsers {
-				if err := p.DeleteUser(u); err != nil {
+				if err := p.DeleteUser(u); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 					return err
+				}
+				for _, oldAccID := range a.ReplacedSubjects {
+					if oldAccID != "" && oldAccID != a.Subject() {
+						if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", oldAccID, u.Subject())); err != nil {
+							return err
+						}
+					}
 				}
 			}
 			a.DeletedUsers = nil
+			for _, oldAccID := range a.ReplacedSubjects {
+				if oldAccID == "" || oldAccID == a.Subject() {
+					continue
+				}
+				for _, u := range a.UserDatas {
+					if u.Ephemeral {
+						continue
+					}
+					if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", oldAccID, u.Subject())); err != nil {
+						return err
+					}
+				}
+				if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", o.Subject(), oldAccID)); err != nil {
+					return err
+				}
+				for _, oldOpID := range o.ReplacedSubjects {
+					if oldOpID != "" && oldOpID != o.Subject() {
+						if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", oldOpID, oldAccID)); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			a.ReplacedSubjects = nil
 		}
+
+		for _, a := range o.DeletedAccounts {
+			if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", o.Subject(), a.Subject())); err != nil {
+				return err
+			}
+			for _, oldOpID := range o.ReplacedSubjects {
+				if oldOpID != "" && oldOpID != o.Subject() {
+					if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", oldOpID, a.Subject())); err != nil {
+						return err
+					}
+				}
+			}
+			for _, oldAccID := range a.ReplacedSubjects {
+				if oldAccID == "" || oldAccID == a.Subject() {
+					continue
+				}
+				if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", o.Subject(), oldAccID)); err != nil {
+					return err
+				}
+				for _, oldOpID := range o.ReplacedSubjects {
+					if oldOpID != "" && oldOpID != o.Subject() {
+						if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", oldOpID, oldAccID)); err != nil {
+							return err
+						}
+					}
+				}
+				for _, u := range a.UserDatas {
+					if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", oldAccID, u.Subject())); err != nil {
+						return err
+					}
+				}
+				for _, u := range a.DeletedUsers {
+					if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", oldAccID, u.Subject())); err != nil {
+						return err
+					}
+				}
+			}
+			if err := p.DeleteKey(a.Key.ID); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+				return err
+			}
+			for _, sk := range a.AccountSigningKeys {
+				if err := p.DeleteKey(sk.ID); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+					return err
+				}
+			}
+			for _, u := range a.UserDatas {
+				if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", a.Subject(), u.Subject())); err != nil {
+					return err
+				}
+				if err := p.DeleteKey(u.Key.ID); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+					return err
+				}
+			}
+			for _, u := range a.DeletedUsers {
+				if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", a.Subject(), u.Subject())); err != nil {
+					return err
+				}
+			}
+			a.ReplacedSubjects = nil
+			a.DeletedUsers = nil
+		}
+		o.DeletedAccounts = nil
+
+		for _, oldOpID := range o.ReplacedSubjects {
+			if oldOpID == "" || oldOpID == o.Subject() {
+				continue
+			}
+			for _, a := range o.AccountDatas {
+				if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", oldOpID, a.Subject())); err != nil {
+					return err
+				}
+			}
+			if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", OperatorPrefix, oldOpID)); err != nil {
+				return err
+			}
+		}
+		o.ReplacedSubjects = nil
 
 		for _, k := range o.AddedKeys {
 			if err := p.PutKey(k); err != nil {
 				return err
 			}
 		}
+		o.AddedKeys = nil
 		for _, k := range o.DeletedKeys {
-			if err := p.DeleteKey(k); err != nil {
+			if err := p.DeleteKey(k); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 				return err
 			}
 		}
-		for _, a := range o.DeletedAccounts {
-			if err := p.DeleteAccount(a); err != nil {
-				return err
-			}
-			if err := p.DeleteKey(a.Key.Public); err != nil {
-				return err
-			}
-			for _, sk := range a.AccountSigningKeys {
-				if err := p.DeleteKey(sk.Public); err != nil {
-					return err
-				}
-			}
-			for _, u := range a.UserDatas {
-				if err := p.DeleteUser(u); err != nil {
-					return err
-				}
-				if err := p.DeleteKey(u.Key.Public); err != nil {
-					return err
-				}
-			}
-		}
+		o.DeletedKeys = nil
 	}
 	return nil
 }

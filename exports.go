@@ -212,11 +212,11 @@ func (b *baseExportImpl) GenerateActivationForSubject(account string, issuer str
 	if subject == "" {
 		return "", fmt.Errorf("subject cannot be empty")
 	}
-	key, err := KeyFrom(account, nkeys.PrefixByteAccount)
+	accID, err := CanonicalIDFor(account, nkeys.PrefixByteAccount)
 	if err != nil {
 		return "", err
 	}
-	ac := jwt.NewActivationClaims(key.Public)
+	ac := jwt.NewActivationClaims(accID)
 	ac.ImportSubject = jwt.Subject(subject)
 	ac.ImportType = b.export.Type
 

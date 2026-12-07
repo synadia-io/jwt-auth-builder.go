@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nkeys"
 )
 
 func (u *UserData) Subject() string {
@@ -15,9 +16,35 @@ func (u *UserData) Name() string {
 	return u.Claim.Name
 }
 
+func (u *UserData) Algorithm() nkeys.Alg {
+	if u.Key != nil {
+		return u.Key.Algorithm()
+	}
+	if u.Claim != nil {
+		return nkeys.Algorithm(u.Claim.Subject)
+	}
+	return nkeys.AlgUnknown
+}
+
 func (u *UserData) IsScoped() bool {
-	_, ok := u.AccountData.Claim.SigningKeys.GetScope(u.Claim.Issuer)
-	return ok
+	if u.AccountData == nil || u.AccountData.Claim == nil || u.Claim == nil {
+		return false
+	}
+	scope, ok := u.AccountData.Claim.SigningKeys.GetScope(u.Claim.Issuer)
+	return ok && scope != nil
+}
+
+func (u *UserData) decodeToken(token string, signer *Key) (*jwt.UserClaims, error) {
+	resolver := func(issuerID string) (string, bool) {
+		if signer != nil && signer.Matches(issuerID) {
+			return signer.Public, true
+		}
+		if u.AccountData != nil {
+			return u.AccountData.resolveKey(issuerID)
+		}
+		return "", false
+	}
+	return DecodeUserClaimsWithResolver(token, resolver)
 }
 
 func (u *UserData) issue(key *Key) error {
@@ -25,12 +52,13 @@ func (u *UserData) issue(key *Key) error {
 	if err != nil {
 		return err
 	}
-	uc, err := jwt.DecodeUserClaims(token)
+	uc, err := u.decodeToken(token, key)
 	if err != nil {
 		return err
 	}
 	u.Claim = uc
 	u.Token = token
+	u.Modified = true
 	return nil
 }
 
@@ -48,7 +76,7 @@ func (u *UserData) update() error {
 	if err != nil {
 		return err
 	}
-	claim, err := jwt.DecodeUserClaims(token)
+	claim, err := u.decodeToken(token, k)
 	if err != nil {
 		return err
 	}
@@ -193,11 +221,16 @@ func (u *UserData) Creds(expiry time.Duration) ([]byte, error) {
 	}
 	// remember the current configuration
 	token := u.Token
+	origClaim := u.Claim
 	if expiry > 0 {
 		defer func() {
 			// restore the old values
 			u.Token = token
-			u.Claim, _ = jwt.DecodeUserClaims(token)
+			if decoded, derr := u.decodeToken(token, nil); derr == nil {
+				u.Claim = decoded
+			} else {
+				u.Claim = origClaim
+			}
 		}()
 		// if we have an expires, set it
 		u.Claim.Expires = time.Now().Add(expiry).Unix()
