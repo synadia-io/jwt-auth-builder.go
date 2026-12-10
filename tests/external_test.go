@@ -23,9 +23,6 @@ func TestExternal(v *testing.T) {
 		if kp == nil {
 			return nil, fmt.Errorf("secret key not found %s", pub)
 		}
-		if kp.Algorithm().IsPostQuantum() {
-			return kp.SignWithContext(data, nkeys.ContextJWTV2)
-		}
 		return kp.Sign(data)
 	}
 	keysFn := func(p nkeys.PrefixByte) (*authb.Key, error) {

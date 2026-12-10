@@ -896,9 +896,6 @@ func Test_PQRollbackOnSignFailure(t *testing.T) {
 			if kp == nil {
 				return nil, errors.New("missing key in test signer")
 			}
-			if nkeys.Algorithm(pub).IsPostQuantum() {
-				return kp.SignWithContext(data, nkeys.ContextJWTV2)
-			}
 			return kp.Sign(data)
 		},
 	})
