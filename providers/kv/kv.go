@@ -177,11 +177,11 @@ func (p *KvProvider) GetChildren(prefix string) (map[string][]byte, error) {
 
 	m := make(map[string][]byte)
 	for _, e := range entries {
+		n := e.Key()[len(prefix)+1:]
 		if e.Operation() != jetstream.KeyValuePut {
-			delete(m, e.Key())
+			delete(m, n)
 			continue
 		} else {
-			n := e.Key()[len(prefix)+1:]
 			m[n] = e.Value()
 		}
 	}
@@ -228,12 +228,31 @@ func (p *KvProvider) LoadOperators() ([]*ab.OperatorData, error) {
 		o.EntityName = o.Claim.Name
 		o.Key, err = p.GetKey(o.Claim.Subject)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				pub := o.Claim.SubjectPublicKey()
+				if pub == "" {
+					pub = o.Claim.Subject
+				}
+				o.Key, err = ab.KeyFrom(pub, nkeys.PrefixByteOperator)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				return nil, err
+			}
+		} else if !o.Key.Matches(o.Claim.Subject) {
+			return nil, fmt.Errorf("stored operator key %q does not match operator subject %q", o.Key.ID, o.Claim.Subject)
 		}
 		for _, sk := range o.Claim.SigningKeys {
 			k, err := p.GetKey(sk)
 			if err != nil {
+				if errors.Is(err, jetstream.ErrKeyNotFound) {
+					continue
+				}
 				return nil, err
+			}
+			if !k.Matches(sk) {
+				return nil, fmt.Errorf("stored operator signing key %q does not match %q", k.ID, ab.CanonicalKeyID(sk))
 			}
 			o.OperatorSigningKeys = append(o.OperatorSigningKeys, k)
 		}
@@ -255,22 +274,44 @@ func (p *KvProvider) LoadAccounts(od *ab.OperatorData) error {
 				Token: string(v),
 			},
 		}
-		ac, err := jwt.DecodeAccountClaims(a.Token)
+		ac, err := ab.DecodeAccountClaimsWithResolver(a.Token, od.Claim.ResolveKey)
 		if err != nil {
 			return err
+		}
+		if !od.Claim.DidSign(ac) {
+			return fmt.Errorf("account %q is not signed by parent operator %q", ac.Name, od.Claim.Name)
 		}
 		a.Modified = false
 		a.Claim = ac
 		a.Loaded = a.Claim.IssuedAt
 		a.EntityName = a.Claim.Name
-		a.Key, err = p.GetKey(a.Claim.Subject)
+		a.Key, err = p.GetKey(a.Claim.PrincipalID())
 		if err != nil {
-			return err
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				pub := a.Claim.PrincipalPublicKey()
+				if pub == "" {
+					pub = a.Claim.Subject
+				}
+				a.Key, err = ab.KeyFrom(pub, nkeys.PrefixByteAccount)
+				if err != nil {
+					return err
+				}
+			} else {
+				return err
+			}
+		} else if !a.Key.Matches(a.Claim.PrincipalID()) {
+			return fmt.Errorf("stored account key %q does not match account principal %q", a.Key.ID, a.Claim.PrincipalID())
 		}
 		for pk := range a.Claim.SigningKeys {
 			k, err := p.GetKey(pk)
 			if err != nil {
+				if errors.Is(err, jetstream.ErrKeyNotFound) {
+					continue
+				}
 				return err
+			}
+			if !k.Matches(pk) {
+				return fmt.Errorf("stored account signing key %q does not match %q", k.ID, ab.CanonicalKeyID(pk))
 			}
 			a.AccountSigningKeys = append(a.AccountSigningKeys, k)
 		}
@@ -292,17 +333,25 @@ func (p *KvProvider) LoadUsers(ad *ab.AccountData) error {
 				Token: string(v),
 			},
 		}
-		uc, err := jwt.DecodeUserClaims(u.Token)
+		uc, err := ab.DecodeUserClaimsForAccount(u.Token, ad.Claim)
 		if err != nil {
+			return err
+		}
+		opStrict := ad.Operator != nil && ad.Operator.Claim != nil && ad.Operator.Claim.StrictSigningKeyUsage
+		if err := ab.ValidateUserClaimForAccount(ad.Claim, uc, opStrict); err != nil {
 			return err
 		}
 		u.Claim = uc
 		u.Modified = false
 		u.Loaded = u.Claim.IssuedAt
 		u.EntityName = u.Claim.Name
+		u.RejectEdits = u.IsScoped()
 		u.Key, err = p.GetKey(u.Claim.Subject)
 		if err != nil {
 			return err
+		}
+		if !u.Key.Matches(u.Claim.Subject) {
+			return fmt.Errorf("stored user key %q does not match user subject %q", u.Key.ID, u.Claim.Subject)
 		}
 
 		ad.UserDatas = append(ad.UserDatas, u)
@@ -311,7 +360,8 @@ func (p *KvProvider) LoadUsers(ad *ab.AccountData) error {
 }
 
 func (p *KvProvider) GetKey(pk string) (*ab.Key, error) {
-	e, err := p.Kv.Get(context.Background(), fmt.Sprintf("keys.%s", pk))
+	id := ab.CanonicalKeyID(pk)
+	e, err := p.Kv.Get(context.Background(), fmt.Sprintf("keys.%s", id))
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +384,18 @@ func (p *KvProvider) GetKey(pk string) (*ab.Key, error) {
 }
 
 func (p *KvProvider) PutKey(key *ab.Key) error {
+	if key == nil {
+		return errors.New("cannot store nil key")
+	}
 	v := key.Seed
+	if len(v) == 0 && key.Pair != nil {
+		if seed, err := key.Pair.Seed(); err == nil {
+			v = seed
+		}
+	}
+	if len(v) == 0 {
+		return errors.New("cannot store key without private seed")
+	}
 	if p.EncryptKey != nil {
 		pk, err := p.EncryptKey.PublicKey()
 		if err != nil {
@@ -345,20 +406,79 @@ func (p *KvProvider) PutKey(key *ab.Key) error {
 			return err
 		}
 	}
-	_, err := p.Kv.Put(context.Background(), fmt.Sprintf("keys.%s", key.Public), v)
+	id := key.ID
+	if id == "" {
+		id = ab.CanonicalKeyID(key.Public)
+	}
+	_, err := p.Kv.Put(context.Background(), fmt.Sprintf("keys.%s", id), v)
 	return err
 }
 
 func (p *KvProvider) DeleteKey(key string) error {
-	return p.Kv.Delete(context.Background(), fmt.Sprintf("keys.%s", key))
+	id := ab.CanonicalKeyID(key)
+	return p.Kv.Delete(context.Background(), fmt.Sprintf("keys.%s", id))
+}
+
+func (p *KvProvider) deleteEntryIfExists(kvKey string) error {
+	err := p.Kv.Delete(context.Background(), kvKey)
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return err
+	}
+	return nil
+}
+
+func (p *KvProvider) putKeyIfHasSeed(key *ab.Key) error {
+	if key == nil {
+		return nil
+	}
+	if len(key.Seed) == 0 && key.Pair != nil {
+		if seed, err := key.Pair.Seed(); err == nil && len(seed) > 0 {
+			key.Seed = seed
+		}
+	}
+	if len(key.Seed) == 0 {
+		return nil
+	}
+	return p.PutKey(key)
 }
 
 func (p *KvProvider) Store(operators []*ab.OperatorData) error {
+	liveKeyIDs := ab.LiveKeyIDs(operators)
 	for _, o := range operators {
-		if err := p.StoreOperator(o); err != nil {
-			return err
+		// 1. Persist new private keys FIRST (only for live keys) before writing JWTs or running any deletes.
+		for _, k := range o.AddedKeys {
+			if k == nil {
+				continue
+			}
+			kid := k.ID
+			if kid == "" {
+				kid = ab.CanonicalKeyID(k.Public)
+			}
+			if _, ok := liveKeyIDs[kid]; !ok {
+				continue
+			}
+			if err := p.putKeyIfHasSeed(k); err != nil {
+				return err
+			}
+		}
+		// Operator keys change only when the operator does.
+		if o.Modified {
+			if err := p.putKeyIfHasSeed(o.Key); err != nil {
+				return err
+			}
+			for _, k := range o.OperatorSigningKeys {
+				if err := p.putKeyIfHasSeed(k); err != nil {
+					return err
+				}
+			}
 		}
 
+		// 2. Write operator, accounts, and users (keys are already durable).
+		if len(o.ReplacedSubjects) > 0 {
+			for _, a := range o.AccountDatas {
+				a.Modified = true
+			}
+		}
 		for _, a := range o.AccountDatas {
 			if err := p.StoreAccount(a); err != nil {
 				return err
@@ -372,44 +492,103 @@ func (p *KvProvider) Store(operators []*ab.OperatorData) error {
 				}
 			}
 			for _, u := range a.DeletedUsers {
-				if err := p.DeleteUser(u); err != nil {
+				if err := p.DeleteUser(u); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 					return err
 				}
 			}
 			a.DeletedUsers = nil
 		}
+		if err := p.StoreOperator(o); err != nil {
+			return err
+		}
+		o.AddedKeys = nil
 
-		for _, k := range o.AddedKeys {
-			if err := p.PutKey(k); err != nil {
-				return err
-			}
-		}
-		for _, k := range o.DeletedKeys {
-			if err := p.DeleteKey(k); err != nil {
-				return err
-			}
-		}
+		// 3. Perform destructive cleanup LAST, never deleting any key still referenced live.
 		for _, a := range o.DeletedAccounts {
-			if err := p.DeleteAccount(a); err != nil {
+			if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", o.Subject(), a.Subject())); err != nil {
 				return err
 			}
-			if err := p.DeleteKey(a.Key.Public); err != nil {
-				return err
+			for _, oldOpID := range o.ReplacedSubjects {
+				if oldOpID != "" && oldOpID != o.Subject() {
+					if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", oldOpID, a.Subject())); err != nil {
+						return err
+					}
+				}
+			}
+			deleteKeyIfUnused := func(id string) error {
+				cid := ab.CanonicalKeyID(id)
+				if cid == "" {
+					return nil
+				}
+				if _, used := liveKeyIDs[cid]; used {
+					return nil
+				}
+				if err := p.DeleteKey(cid); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+					return err
+				}
+				return nil
+			}
+			if a.Key != nil {
+				if err := deleteKeyIfUnused(a.Key.ID); err != nil {
+					return err
+				}
+			}
+			if a.Subject() != "" {
+				if err := deleteKeyIfUnused(a.Subject()); err != nil {
+					return err
+				}
 			}
 			for _, sk := range a.AccountSigningKeys {
-				if err := p.DeleteKey(sk.Public); err != nil {
-					return err
+				if sk != nil {
+					if err := deleteKeyIfUnused(sk.ID); err != nil {
+						return err
+					}
 				}
 			}
 			for _, u := range a.UserDatas {
-				if err := p.DeleteUser(u); err != nil {
+				if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", a.Subject(), u.Subject())); err != nil {
 					return err
 				}
-				if err := p.DeleteKey(u.Key.Public); err != nil {
+				if !u.Ephemeral && u.Key != nil {
+					if err := deleteKeyIfUnused(u.Key.ID); err != nil {
+						return err
+					}
+				}
+			}
+			for _, u := range a.DeletedUsers {
+				if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", a.Subject(), u.Subject())); err != nil {
 					return err
 				}
 			}
+			a.DeletedUsers = nil
 		}
+		o.DeletedAccounts = nil
+
+		for _, oldOpID := range o.ReplacedSubjects {
+			if oldOpID == "" || oldOpID == o.Subject() {
+				continue
+			}
+			for _, a := range o.AccountDatas {
+				if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", oldOpID, a.Subject())); err != nil {
+					return err
+				}
+			}
+			if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", OperatorPrefix, oldOpID)); err != nil {
+				return err
+			}
+		}
+		o.ReplacedSubjects = nil
+
+		for _, k := range o.DeletedKeys {
+			cid := ab.CanonicalKeyID(k)
+			if _, used := liveKeyIDs[cid]; used {
+				continue
+			}
+			if err := p.DeleteKey(cid); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+				return err
+			}
+		}
+		o.DeletedKeys = nil
 	}
 	return nil
 }
@@ -418,17 +597,17 @@ func (p *KvProvider) StoreOperator(o *ab.OperatorData) error {
 	if !o.Modified {
 		return nil
 	}
-	_, err := p.Kv.Put(context.Background(), fmt.Sprintf("%s.%s", OperatorPrefix, o.Subject()), []byte(o.Token))
-	if err != nil {
-		return err
-	}
-	if err := p.PutKey(o.Key); err != nil {
+	if err := p.putKeyIfHasSeed(o.Key); err != nil {
 		return err
 	}
 	for _, k := range o.OperatorSigningKeys {
-		if err := p.PutKey(k); err != nil {
+		if err := p.putKeyIfHasSeed(k); err != nil {
 			return err
 		}
+	}
+	_, err := p.Kv.Put(context.Background(), fmt.Sprintf("%s.%s", OperatorPrefix, o.Subject()), []byte(o.Token))
+	if err != nil {
+		return err
 	}
 	o.Loaded = o.Claim.IssuedAt
 	o.Modified = false
@@ -439,19 +618,19 @@ func (p *KvProvider) StoreAccount(a *ab.AccountData) error {
 	if !a.Modified {
 		return nil
 	}
+	if err := p.putKeyIfHasSeed(a.Key); err != nil {
+		return err
+	}
+	for _, k := range a.AccountSigningKeys {
+		if err := p.putKeyIfHasSeed(k); err != nil {
+			return err
+		}
+	}
 	_, err := p.Kv.Put(context.Background(),
 		fmt.Sprintf("%s.%s", a.Operator.Subject(), a.Subject()),
 		[]byte(a.Token))
 	if err != nil {
 		return err
-	}
-	if err := p.PutKey(a.Key); err != nil {
-		return err
-	}
-	for _, k := range a.AccountSigningKeys {
-		if err := p.PutKey(k); err != nil {
-			return err
-		}
 	}
 	a.Loaded = a.Claim.IssuedAt
 	a.Modified = false

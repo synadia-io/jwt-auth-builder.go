@@ -1,13 +1,13 @@
 module github.com/synadia-io/jwt-auth-builder.go
 
-go 1.26.0
+go 1.27.0
 
 require (
-	github.com/nats-io/jwt/v2 v2.8.3
-	github.com/nats-io/nats-server/v2 v2.15.3
+	github.com/nats-io/jwt/v2 v2.9.0
+	github.com/nats-io/nats-server/v2 v2.15.1-0.20261210004456-bdba2d0c21ed
 	github.com/nats-io/nats.go v1.56.0
-	github.com/nats-io/nkeys v0.4.17
-	github.com/nats-io/nsc/v2 v2.15.0
+	github.com/nats-io/nkeys v0.5.0
+	github.com/nats-io/nsc/v2 v2.15.2-0.20261210021533-1572107bf394
 	github.com/nats-io/nuid v1.0.1
 	github.com/stretchr/testify v1.12.1
 	github.com/synadia-io/orbit.go/natscontext v0.1.4
@@ -20,7 +20,7 @@ require (
 	github.com/minio/highwayhash v1.0.4 // indirect
 	github.com/mitchellh/go-homedir v1.1.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
