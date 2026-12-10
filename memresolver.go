@@ -19,8 +19,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -28,11 +30,13 @@ import (
 )
 
 type MemResolverConfigBuilder struct {
-	operator   string
-	claims     map[string]string
-	pubToName  map[string]string
-	dir        string
-	sysAccount string
+	operator        string
+	operatorClaim   *jwt.OperatorClaims
+	pendingAccounts []string
+	claims          map[string]string
+	pubToName       map[string]string
+	dir             string
+	sysAccount      string
 }
 
 func NewMemResolverConfigBuilder() *MemResolverConfigBuilder {
@@ -48,27 +52,59 @@ func (cb *MemResolverConfigBuilder) SetOutputDir(fp string) error {
 }
 
 func (cb *MemResolverConfigBuilder) SetSystemAccount(id string) error {
-	cb.sysAccount = id
+	cb.sysAccount = CanonicalKeyID(id)
 	return nil
 }
 
+func (cb *MemResolverConfigBuilder) decodeAccountForOperator(token string, oc *jwt.OperatorClaims) (*jwt.AccountClaims, error) {
+	ac, err := DecodeAccountClaimsWithResolver(token, oc.ResolveKey)
+	if err != nil {
+		return nil, err
+	}
+	if !oc.DidSign(ac) {
+		return nil, fmt.Errorf("account %q is not signed by operator %q", ac.Name, oc.Name)
+	}
+	return ac, nil
+}
+
 func (cb *MemResolverConfigBuilder) Add(rawClaim []byte) error {
-	token := string(rawClaim)
-	gc, err := jwt.DecodeGeneric(token)
+	token := strings.TrimSpace(string(rawClaim))
+	ut, err := jwt.ParseUnverified(token)
 	if err != nil {
 		return err
 	}
-	switch gc.ClaimType() {
+	switch ut.Type() {
 	case jwt.OperatorClaim:
 		oc, err := jwt.DecodeOperatorClaims(token)
 		if err != nil {
 			return err
 		}
+		// Validate all previously accepted and pending accounts against the new operator
+		// before committing builder state (atomic on error, order-independent).
+		newClaims := make(map[string]string, len(cb.claims)+len(cb.pendingAccounts))
+		newPubToName := make(map[string]string, len(cb.pubToName)+len(cb.pendingAccounts)+2)
+		toks := slices.AppendSeq(make([]string, 0, len(cb.claims)+len(cb.pendingAccounts)), maps.Values(cb.claims))
+		for _, tok := range append(toks, cb.pendingAccounts...) {
+			ac, err := cb.decodeAccountForOperator(tok, oc)
+			if err != nil {
+				return err
+			}
+			newClaims[ac.Subject] = tok
+			newPubToName[ac.Subject] = ac.Name
+		}
+		newPubToName[oc.Subject] = oc.Name
+		newPubToName["__OPERATOR__"] = oc.Subject
 		cb.operator = token
-		cb.pubToName[oc.Subject] = oc.Name
-		cb.pubToName["__OPERATOR__"] = oc.Subject
+		cb.operatorClaim = oc
+		cb.claims = newClaims
+		cb.pubToName = newPubToName
+		cb.pendingAccounts = nil
 	case jwt.AccountClaim:
-		ac, err := jwt.DecodeAccountClaims(token)
+		if cb.operatorClaim == nil {
+			cb.pendingAccounts = append(cb.pendingAccounts, token)
+			return nil
+		}
+		ac, err := cb.decodeAccountForOperator(token, cb.operatorClaim)
 		if err != nil {
 			return err
 		}
@@ -84,6 +120,9 @@ func (cb *MemResolverConfigBuilder) GenerateConfig() ([]byte, error) {
 	opk := cb.pubToName["__OPERATOR__"]
 	if opk == "" {
 		return nil, errors.New("operator is not set")
+	}
+	if len(cb.pendingAccounts) > 0 {
+		return nil, fmt.Errorf("%w: pending post-quantum accounts could not be verified", jwt.ErrIssuerKeyRequired)
 	}
 	buf.WriteString(fmt.Sprintf("// Operator %q\n", cb.pubToName[opk]))
 	buf.WriteString(fmt.Sprintf("operator: %s\n\n", cb.operator))
@@ -128,6 +167,9 @@ func (cb *MemResolverConfigBuilder) GenerateDir() ([]byte, error) {
 	opk := cb.pubToName["__OPERATOR__"]
 	if opk == "" {
 		return nil, errors.New("operator is not set")
+	}
+	if len(cb.pendingAccounts) > 0 {
+		return nil, fmt.Errorf("%w: pending post-quantum accounts could not be verified", jwt.ErrIssuerKeyRequired)
 	}
 
 	fn, err := cb.writeFile(cb.dir, cb.pubToName[opk], cb.operator)

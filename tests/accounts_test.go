@@ -63,10 +63,11 @@ func (t *ProviderSuite) Test_AccountsBasics() {
 	t.NoError(err)
 
 	ai := a.(*authb.AccountData)
+	od := o.(*authb.OperatorData)
 	t.Equal(ai.Claim.Subject, a.Subject())
 	t.Equal(o.Subject(), a.Issuer())
 
-	acct, err := authb.NewAccountFromJWT(a.JWT())
+	acct, err := authb.NewAccountFromJWTWithResolver(a.JWT(), od.Claim.ResolveKey)
 	t.NoError(err)
 	t.Equal(acct.Subject(), a.Subject())
 	err = acct.SetExpiry(time.Now().Unix())
@@ -838,22 +839,22 @@ func (t *ProviderSuite) Test_AccountRevokeUser() {
 	t.NotNil(revocations)
 	t.Len(revocations.List(), 0)
 
-	uk := t.UserKey().Public
-	err = revocations.Add(uk, time.Now())
+	uk := t.UserKey()
+	err = revocations.Add(uk.Public, time.Now())
 	t.NoError(err)
 
 	revokes := revocations.List()
 	t.Len(revokes, 1)
-	t.Equal(uk, revokes[0].PublicKey())
+	t.Equal(uk.ID, revokes[0].PublicKey())
 
 	t.NoError(auth.Commit())
 	t.NoError(auth.Reload())
 
 	a = t.GetAccount(auth, "O", "A")
 	t.NotNil(a)
-	t.True(a.Revocations().Contains(uk))
+	t.True(a.Revocations().Contains(uk.Public))
 
-	ok, err := a.Revocations().Delete(uk)
+	ok, err := a.Revocations().Delete(uk.Public)
 	t.NoError(err)
 	t.True(ok)
 
@@ -862,7 +863,7 @@ func (t *ProviderSuite) Test_AccountRevokeUser() {
 
 	a = t.GetAccount(auth, "O", "A")
 	t.NotNil(a)
-	t.False(a.Revocations().Contains(uk))
+	t.False(a.Revocations().Contains(uk.Public))
 }
 
 func (t *ProviderSuite) Test_AccountRevokeWildcard() {
@@ -968,13 +969,16 @@ func (t *ProviderSuite) Test_AccountSignClaim() {
 	t.NoError(scope.SubPermissions().SetDeny(">"))
 	t.NoError(scope.PubPermissions().SetDeny(">"))
 
+	ad := a.(*authb.AccountData)
+	od := o.(*authb.OperatorData)
 	gc := jwt.NewGenericClaims(a.Subject())
 	gc.Name = "t"
 	gc.Data["testing"] = "foo"
 	token, err := a.IssueClaim(gc, "")
 	t.NoError(err)
-	gc, err = jwt.DecodeGeneric(token)
+	dec, err := jwt.DecodeWithResolver(token, ad.Claim.ResolveKey)
 	t.NoError(err)
+	gc = dec.(*jwt.GenericClaims)
 	t.Equal(gc.Issuer, a.Subject())
 	_, err = a.IssueClaim(gc, scope.Key())
 	t.Error(err)
@@ -984,7 +988,7 @@ func (t *ProviderSuite) Test_AccountSignClaim() {
 	t.NoError(err)
 	token, err = a.IssueClaim(jwt.NewUserClaims(ukey.Public), "")
 	t.NoError(err)
-	u, err := jwt.DecodeUserClaims(token)
+	u, err := authb.DecodeUserClaimsForAccount(token, ad.Claim)
 	t.NoError(err)
 	t.Equal(u.Issuer, a.Subject())
 
@@ -994,7 +998,7 @@ func (t *ProviderSuite) Test_AccountSignClaim() {
 	uc.UserPermissionLimits.Permissions.Pub.Allow.Add("foo")
 	token, err = a.IssueClaim(uc, sk)
 	t.NoError(err)
-	u, err = jwt.DecodeUserClaims(token)
+	u, err = authb.DecodeUserClaimsForAccount(token, ad.Claim)
 	t.NoError(err)
 	t.Equal(u.Issuer, sk)
 	t.Equal(u.IssuerAccount, a.Subject())
@@ -1003,7 +1007,7 @@ func (t *ProviderSuite) Test_AccountSignClaim() {
 	// scoped deletes pub perms
 	token, err = a.IssueClaim(jwt.NewUserClaims(ukey.Public), scope.Key())
 	t.NoError(err)
-	u, err = jwt.DecodeUserClaims(token)
+	u, err = authb.DecodeUserClaimsForAccount(token, ad.Claim)
 	t.NoError(err)
 	t.False(u.UserPermissionLimits.Permissions.Pub.Allow.Contains("foo"))
 
@@ -1023,7 +1027,7 @@ func (t *ProviderSuite) Test_AccountSignClaim() {
 	t.Error(err)
 	t.Contains(err.Error(), "accounts cannot issue operator claims")
 
-	ac, err := jwt.DecodeAccountClaims(a.JWT())
+	ac, err := authb.DecodeAccountClaimsWithResolver(a.JWT(), od.Claim.ResolveKey)
 	t.NoError(err)
 	_, err = a.IssueClaim(ac, "")
 	t.NoError(err)

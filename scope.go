@@ -345,7 +345,7 @@ func toScopeLimits(account *AccountData, scope *jwt.UserScope) ScopeLimits {
 }
 
 func (s *ScopeImpl) Key() string {
-	return s.scope.Key
+	return CanonicalKeyID(s.scope.Key)
 }
 
 func (s *ScopeImpl) Role() string {

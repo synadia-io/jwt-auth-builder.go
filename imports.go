@@ -14,14 +14,14 @@ func newImport(name string, account string, subject string, et jwt.ExportType) (
 	if subject == "" {
 		return nil, errors.New("subject cannot be empty")
 	}
-	ak, err := KeyFrom(account, nkeys.PrefixByteAccount)
+	ak, err := CanonicalIDFor(account, nkeys.PrefixByteAccount)
 	if err != nil {
 		return nil, err
 	}
 	return &jwt.Import{
 		Name:    name,
 		Subject: jwt.Subject(subject),
-		Account: ak.Public,
+		Account: ak,
 		Type:    et,
 	}, nil
 }
@@ -143,11 +143,11 @@ func (b *baseImportImpl) Account() string {
 }
 
 func (b *baseImportImpl) SetAccount(account string) error {
-	k, err := KeyFrom(account, nkeys.PrefixByteAccount)
+	ak, err := CanonicalIDFor(account, nkeys.PrefixByteAccount)
 	if err != nil {
 		return err
 	}
-	b.in.Account = k.Public
+	b.in.Account = ak
 	return b.update()
 }
 
