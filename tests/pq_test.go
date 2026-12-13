@@ -15,6 +15,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nkeys"
+	nscstore "github.com/nats-io/nsc/v2/cmd/store"
 	"github.com/nats-io/nuid"
 	"github.com/stretchr/testify/require"
 	authb "github.com/synadia-io/jwt-auth-builder.go"
@@ -999,4 +1000,58 @@ func Test_PQKeyHelpersAndCustomKeysWithAlgFn(t *testing.T) {
 	require.Equal(t, k.ID, cid)
 	_, err = authb.CanonicalIDFor(k.ID, nkeys.PrefixByteUser)
 	require.Error(t, err)
+}
+
+func Test_NscProviderPQKeySharding(t *testing.T) {
+	ts := NewNscStore(t)
+	defer ts.Cleanup()
+	p := nsc.NewNscProvider(ts.StoresDir(), ts.KeysDir())
+
+	auth, err := authb.NewAuth(p)
+	require.NoError(t, err)
+
+	o44, err := auth.Operators().Add("PQ44_SHARD_OP")
+	require.NoError(t, err)
+	a44, err := o44.Accounts().Add("PQ44_SHARD_ACC")
+	require.NoError(t, err)
+	u44, err := a44.Users().Add("PQ44_SHARD_USR", "")
+	require.NoError(t, err)
+
+	o65, err := auth.Operators().AddWithAlg("PQ65_SHARD_OP", nkeys.AlgMLDSA65)
+	require.NoError(t, err)
+	oEd, err := auth.Operators().AddWithAlg("ED_SHARD_OP", nkeys.AlgEd25519)
+	require.NoError(t, err)
+
+	require.NoError(t, auth.Commit())
+
+	for _, id := range []string{o44.Subject(), a44.Subject(), u44.Subject(), o65.Subject()} {
+		require.Equal(t, "PQ", id[1:3])
+		want := filepath.Join(ts.KeysDir(), nscstore.KeysDir, id[:1], id[1:4], id[4:6], id+nscstore.NKeyExtension)
+		require.Equal(t, want, ts.KeyPath(id))
+		require.Equal(t, want, nscstore.GetKeyPath(id))
+		require.FileExists(t, want)
+		oldPath := filepath.Join(ts.KeysDir(), nscstore.KeysDir, id[:1], id[1:3], id+nscstore.NKeyExtension)
+		require.NoFileExists(t, oldPath)
+	}
+
+	edID := oEd.Subject()
+	wantEd := filepath.Join(ts.KeysDir(), nscstore.KeysDir, edID[:1], edID[1:3], edID+nscstore.NKeyExtension)
+	require.Equal(t, wantEd, ts.KeyPath(edID))
+	require.Equal(t, wantEd, nscstore.GetKeyPath(edID))
+	require.FileExists(t, wantEd)
+
+	// Deleting the PQ account removes its account and user keys and cleans up empty PQ<alg> dirs.
+	require.NoError(t, o44.Accounts().Delete("PQ44_SHARD_ACC"))
+	require.NoError(t, auth.Commit())
+	require.False(t, ts.KeyExists(a44.Subject()))
+	require.False(t, ts.KeyExists(u44.Subject()))
+	require.NoDirExists(t, filepath.Join(ts.KeysDir(), nscstore.KeysDir, "A", a44.Subject()[1:4]))
+	require.NoDirExists(t, filepath.Join(ts.KeysDir(), nscstore.KeysDir, "U", u44.Subject()[1:4]))
+	require.True(t, ts.KeyExists(o44.Subject()))
+
+	// Corrupting a stored key file with a different key's seed must fail reload.
+	otherKey, err := authb.KeyFor(nkeys.PrefixByteOperator)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(ts.KeyPath(o44.Subject()), otherKey.Seed, 0o600))
+	require.Error(t, auth.Reload())
 }

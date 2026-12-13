@@ -34,16 +34,29 @@ func (ts *NscStore) KeysDir() string {
 	return filepath.Join(ts.root, home.KeysSubDirName)
 }
 
-func (ts *NscStore) KeyExists(k string) bool {
+func (ts *NscStore) KeyPath(k string) string {
 	id := authb.CanonicalKeyID(k)
-	fp := filepath.Join(ts.KeysDir(), store.KeysDir, id[:1], id[1:3], fmt.Sprintf("%s%s", id, store.NKeyExtension))
+	if len(id) < 3 {
+		return ""
+	}
+	if len(id) > 6 && id[1:3] == "PQ" {
+		return filepath.Join(ts.KeysDir(), store.KeysDir, id[:1], id[1:4], id[4:6], fmt.Sprintf("%s%s", id, store.NKeyExtension))
+	}
+	return filepath.Join(ts.KeysDir(), store.KeysDir, id[:1], id[1:3], fmt.Sprintf("%s%s", id, store.NKeyExtension))
+}
+
+func (ts *NscStore) KeyExists(k string) bool {
+	fp := ts.KeyPath(k)
+	if fp == "" {
+		return false
+	}
 	_, err := os.Stat(fp)
 	return err == nil
 }
 
 func (ts *NscStore) GetKey(k string) *authb.Key {
-	id := authb.CanonicalKeyID(k)
-	fp := filepath.Join(ts.KeysDir(), store.KeysDir, id[:1], id[1:3], fmt.Sprintf("%s%s", id, store.NKeyExtension))
+	fp := ts.KeyPath(k)
+	require.NotEmpty(ts.t, fp)
 	d, err := os.ReadFile(fp)
 	require.NoError(ts.t, err)
 	key, err := authb.KeyFrom(string(d))
@@ -99,8 +112,8 @@ func (ts *NscStore) GetUser(operator string, account string, name string) *jwt.U
 }
 
 func (ts *NscStore) DeleteKey(k string) {
-	id := authb.CanonicalKeyID(k)
-	fp := filepath.Join(ts.KeysDir(), store.KeysDir, id[:1], id[1:3], fmt.Sprintf("%s%s", id, store.NKeyExtension))
+	fp := ts.KeyPath(k)
+	require.NotEmpty(ts.t, fp)
 	require.NoError(ts.t, os.Remove(fp))
 }
 
