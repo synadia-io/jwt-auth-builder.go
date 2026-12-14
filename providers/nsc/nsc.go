@@ -281,11 +281,13 @@ func nscName(n string) string {
 // store. Store runs it over every operator before any key or jwt is written.
 func checkNames(o *authb.OperatorData) error {
 	check := func(kind string, n string) error {
-		if err := store.ValidName(nscName(n)); err != nil {
+		if err := store.ValidName(n); err != nil {
 			return fmt.Errorf("invalid %s name %q: %w", kind, n, err)
 		}
 		return nil
 	}
+	// the operator directory is created with the name as given, while
+	// accounts and users are stored under their trimmed name
 	if o.Loaded == 0 {
 		if err := check("operator", o.EntityName); err != nil {
 			return err
@@ -293,13 +295,13 @@ func checkNames(o *authb.OperatorData) error {
 	}
 	for _, ad := range o.AccountDatas {
 		if ad.Modified {
-			if err := check("account", ad.Claim.Name); err != nil {
+			if err := check("account", nscName(ad.Claim.Name)); err != nil {
 				return err
 			}
 		}
 		for _, ud := range ad.UserDatas {
 			if ud.Modified && !ud.Ephemeral {
-				if err := check("user", ud.Claim.Name); err != nil {
+				if err := check("user", nscName(ud.Claim.Name)); err != nil {
 					return err
 				}
 			}

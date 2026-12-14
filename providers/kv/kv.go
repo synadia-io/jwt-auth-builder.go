@@ -363,7 +363,7 @@ func parseAs[T jwt.Claims](token string) (T, error) {
 	}
 	c, ok := ut.UnverifiedClaims().(T)
 	if !ok {
-		return zero, fmt.Errorf("expected %T, got %s jwt", zero, ut.UnverifiedClaims().ClaimType())
+		return zero, fmt.Errorf("expected %T, got %s jwt", zero, ut.Type())
 	}
 	return c, nil
 }

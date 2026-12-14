@@ -215,3 +215,27 @@ func (t *ProviderSuite) Test_NscInvalidNameInLaterOperatorWritesNothing() {
 	t.False(t.Store.OperatorExists("O2"))
 	t.False(ts.KeyExists(o2.Subject()))
 }
+
+// the operator directory uses the name as given, so surrounding control
+// characters are refused rather than trimmed
+func (t *ProviderSuite) Test_NscRejectsOperatorNameWithControlChars() {
+	if t.Kind != NscProvider {
+		t.T().Skip("names are only paths in the nsc store")
+	}
+	ts := t.Store.(*NscStore)
+	for _, name := range []string{"O\n", "\tO", "O\r\n"} {
+		auth, err := authb.NewAuth(t.Provider)
+		t.Require().NoError(err)
+		o, err := auth.Operators().Add(name)
+		if err != nil {
+			// rejected by the builder already
+			continue
+		}
+		err = auth.Commit()
+		t.Require().Error(err, "%q", name)
+		t.Contains(err.Error(), "invalid operator name", "%q", name)
+		t.False(ts.KeyExists(o.Subject()), "%q", name)
+		_, err = os.Stat(filepath.Join(ts.StoresDir(), name))
+		t.True(os.IsNotExist(err), "%q", name)
+	}
+}
