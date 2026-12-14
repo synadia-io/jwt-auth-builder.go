@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nsc/v2/cmd/store"
 	"github.com/nats-io/nsc/v2/home"
@@ -80,7 +79,9 @@ func (a *NscProvider) loadOperator(si store.IStore) (*authb.OperatorData, error)
 	if err != nil {
 		return nil, err
 	}
-	oc, err := jwt.DecodeOperatorClaims(string(token))
+	// load like nsc does: parse without verifying, so entities whose signer
+	// was rotated out still load and can be re-signed or deleted
+	oc, err := si.ReadOperatorClaim()
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +127,7 @@ func (a *NscProvider) loadOperator(si store.IStore) (*authb.OperatorData, error)
 			}
 		}
 	}
-	od.AccountDatas, err = a.loadAccounts(si, ks, oc)
+	od.AccountDatas, err = a.loadAccounts(si, ks)
 	if err != nil {
 		return nil, err
 	}
@@ -136,14 +137,14 @@ func (a *NscProvider) loadOperator(si store.IStore) (*authb.OperatorData, error)
 	return od, err
 }
 
-func (a *NscProvider) loadAccounts(si store.IStore, ks store.KeyStore, oc *jwt.OperatorClaims) ([]*authb.AccountData, error) {
+func (a *NscProvider) loadAccounts(si store.IStore, ks store.KeyStore) ([]*authb.AccountData, error) {
 	var datas []*authb.AccountData
 	accountNames, err := si.ListSubContainers(store.Accounts)
 	if err != nil {
 		return nil, err
 	}
 	for _, name := range accountNames {
-		data, err := a.loadAccount(si, ks, oc, name)
+		data, err := a.loadAccount(si, ks, name)
 		if err != nil {
 			return nil, err
 		}
@@ -152,23 +153,16 @@ func (a *NscProvider) loadAccounts(si store.IStore, ks store.KeyStore, oc *jwt.O
 	return datas, nil
 }
 
-func (a *NscProvider) loadAccount(si store.IStore, ks store.KeyStore, oc *jwt.OperatorClaims, name string) (*authb.AccountData, error) {
+func (a *NscProvider) loadAccount(si store.IStore, ks store.KeyStore, name string) (*authb.AccountData, error) {
 	ad := &authb.AccountData{BaseData: authb.BaseData{EntityName: name}}
 	token, err := si.ReadRawAccountClaim(name)
 	if err != nil {
 		return nil, err
 	}
 	ad.Token = string(token)
-	var resolver jwt.KeyResolver
-	if oc != nil {
-		resolver = oc.ResolveKey
-	}
-	ad.Claim, err = authb.DecodeAccountClaimsWithResolver(ad.Token, resolver)
+	ad.Claim, err = si.ReadAccountClaim(name)
 	if err != nil {
 		return nil, err
-	}
-	if oc != nil && !oc.DidSign(ad.Claim) {
-		return nil, fmt.Errorf("account %q is not signed by parent operator %q", ad.Claim.Name, oc.Name)
 	}
 	ad.Loaded = ad.Claim.IssuedAt
 	k, kerr := ks.GetKeyPair(ad.Claim.PrincipalID())
@@ -211,8 +205,7 @@ func (a *NscProvider) loadAccount(si store.IStore, ks store.KeyStore, oc *jwt.Op
 		}
 	}
 
-	opStrict := oc != nil && oc.StrictSigningKeyUsage
-	ad.UserDatas, err = a.loadUsers(si, ks, ad.Claim, opStrict, name)
+	ad.UserDatas, err = a.loadUsers(si, ks, name)
 	if err != nil {
 		return nil, err
 	}
@@ -224,14 +217,14 @@ func (a *NscProvider) loadAccount(si store.IStore, ks store.KeyStore, oc *jwt.Op
 	return ad, err
 }
 
-func (a *NscProvider) loadUsers(si store.IStore, ks store.KeyStore, ac *jwt.AccountClaims, opStrict bool, account string) ([]*authb.UserData, error) {
+func (a *NscProvider) loadUsers(si store.IStore, ks store.KeyStore, account string) ([]*authb.UserData, error) {
 	var datas []*authb.UserData
 	names, err := si.ListEntries(store.Accounts, account, store.Users)
 	if err != nil {
 		return nil, err
 	}
 	for _, name := range names {
-		data, err := a.loadUser(si, ks, ac, opStrict, account, name)
+		data, err := a.loadUser(si, ks, account, name)
 		if err != nil {
 			return nil, err
 		}
@@ -240,7 +233,7 @@ func (a *NscProvider) loadUsers(si store.IStore, ks store.KeyStore, ac *jwt.Acco
 	return datas, nil
 }
 
-func (a *NscProvider) loadUser(si store.IStore, ks store.KeyStore, ac *jwt.AccountClaims, opStrict bool, account string, name string) (*authb.UserData, error) {
+func (a *NscProvider) loadUser(si store.IStore, ks store.KeyStore, account string, name string) (*authb.UserData, error) {
 	var err error
 	ud := &authb.UserData{BaseData: authb.BaseData{EntityName: name}}
 	token, err := si.ReadRawUserClaim(account, name)
@@ -248,11 +241,8 @@ func (a *NscProvider) loadUser(si store.IStore, ks store.KeyStore, ac *jwt.Accou
 		return nil, err
 	}
 	ud.Token = string(token)
-	ud.Claim, err = authb.DecodeUserClaimsForAccount(ud.Token, ac)
+	ud.Claim, err = si.ReadUserClaim(account, name)
 	if err != nil {
-		return nil, err
-	}
-	if err := authb.ValidateUserClaimForAccount(ac, ud.Claim, opStrict); err != nil {
 		return nil, err
 	}
 	ud.Loaded = ud.Claim.IssuedAt
@@ -281,7 +271,52 @@ func (a *NscProvider) loadUser(si store.IStore, ks store.KeyStore, ac *jwt.Accou
 	return ud, nil
 }
 
+// nscName is the name nsc stores an entity under: StoreRaw files accounts and
+// users by their trimmed jwt name, so deletes have to use the same one.
+func nscName(n string) string {
+	return store.SafeName(n)
+}
+
+// checkNames rejects names of new and modified entities that nsc can't
+// store. Store runs it over every operator before any key or jwt is written.
+func checkNames(o *authb.OperatorData) error {
+	check := func(kind string, n string) error {
+		if err := store.ValidName(n); err != nil {
+			return fmt.Errorf("invalid %s name %q: %w", kind, n, err)
+		}
+		return nil
+	}
+	// the operator directory is created with the name as given, while
+	// accounts and users are stored under their trimmed name
+	if o.Loaded == 0 {
+		if err := check("operator", o.EntityName); err != nil {
+			return err
+		}
+	}
+	for _, ad := range o.AccountDatas {
+		if ad.Modified {
+			if err := check("account", nscName(ad.Claim.Name)); err != nil {
+				return err
+			}
+		}
+		for _, ud := range ad.UserDatas {
+			if ud.Modified && !ud.Ephemeral {
+				if err := check("user", nscName(ud.Claim.Name)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (a *NscProvider) Store(operators []*authb.OperatorData) error {
+	// check every name before any key or jwt is written, for all operators
+	for _, o := range operators {
+		if err := checkNames(o); err != nil {
+			return err
+		}
+	}
 	liveKeyIDs := authb.LiveKeyIDs(operators)
 	for _, o := range operators {
 		var err error
@@ -380,7 +415,7 @@ func (a *NscProvider) Store(operators []*authb.OperatorData) error {
 			}
 
 			for _, u := range account.DeletedUsers {
-				if err := s.Delete(store.Accounts, account.EntityName, store.Users, store.JwtName(u.EntityName)); err != nil && !os.IsNotExist(err) {
+				if err := s.Delete(store.Accounts, nscName(account.EntityName), store.Users, store.JwtName(nscName(u.EntityName))); err != nil && !os.IsNotExist(err) {
 					return err
 				}
 			}
@@ -389,16 +424,16 @@ func (a *NscProvider) Store(operators []*authb.OperatorData) error {
 		o.ReplacedSubjects = nil
 
 		for _, account := range o.DeletedAccounts {
-			if s.Has(store.Accounts, account.EntityName) {
+			if s.Has(store.Accounts, nscName(account.EntityName)) {
 				// check for users on disk that aren't in the model (including pending DeletedUsers)
 				known := make(map[string]bool)
 				for _, u := range account.UserDatas {
-					known[u.EntityName] = true
+					known[nscName(u.EntityName)] = true
 				}
 				for _, u := range account.DeletedUsers {
-					known[u.EntityName] = true
+					known[nscName(u.EntityName)] = true
 				}
-				diskUsers, err := s.ListEntries(store.Accounts, account.EntityName, store.Users)
+				diskUsers, err := s.ListEntries(store.Accounts, nscName(account.EntityName), store.Users)
 				if err != nil {
 					return err
 				}
@@ -409,7 +444,7 @@ func (a *NscProvider) Store(operators []*authb.OperatorData) error {
 				}
 				// delete users
 				for _, u := range account.UserDatas {
-					if err := s.Delete(store.Accounts, account.EntityName, store.Users, store.JwtName(u.EntityName)); err != nil && !os.IsNotExist(err) {
+					if err := s.Delete(store.Accounts, nscName(account.EntityName), store.Users, store.JwtName(nscName(u.EntityName))); err != nil && !os.IsNotExist(err) {
 						return err
 					}
 					if !u.Ephemeral && u.Key != nil {
@@ -419,20 +454,20 @@ func (a *NscProvider) Store(operators []*authb.OperatorData) error {
 					}
 				}
 				for _, u := range account.DeletedUsers {
-					if err := s.Delete(store.Accounts, account.EntityName, store.Users, store.JwtName(u.EntityName)); err != nil && !os.IsNotExist(err) {
+					if err := s.Delete(store.Accounts, nscName(account.EntityName), store.Users, store.JwtName(nscName(u.EntityName))); err != nil && !os.IsNotExist(err) {
 						return err
 					}
 				}
 				// remove empty users dir, account jwt, account dir
-				if s.Has(store.Accounts, account.EntityName, store.Users) {
-					if err := s.Delete(store.Accounts, account.EntityName, store.Users); err != nil && !os.IsNotExist(err) {
+				if s.Has(store.Accounts, nscName(account.EntityName), store.Users) {
+					if err := s.Delete(store.Accounts, nscName(account.EntityName), store.Users); err != nil && !os.IsNotExist(err) {
 						return err
 					}
 				}
-				if err := s.Delete(store.Accounts, account.EntityName, store.JwtName(account.EntityName)); err != nil && !os.IsNotExist(err) {
+				if err := s.Delete(store.Accounts, nscName(account.EntityName), store.JwtName(nscName(account.EntityName))); err != nil && !os.IsNotExist(err) {
 					return err
 				}
-				if err := s.Delete(store.Accounts, account.EntityName); err != nil && !os.IsNotExist(err) {
+				if err := s.Delete(store.Accounts, nscName(account.EntityName)); err != nil && !os.IsNotExist(err) {
 					return err
 				}
 			}

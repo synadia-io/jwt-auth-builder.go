@@ -218,7 +218,7 @@ func (p *KvProvider) LoadOperators() ([]*ab.OperatorData, error) {
 				Token: string(v),
 			},
 		}
-		oc, err := jwt.DecodeOperatorClaims(o.Token)
+		oc, err := parseAs[*jwt.OperatorClaims](o.Token)
 		if err != nil {
 			return nil, err
 		}
@@ -274,12 +274,9 @@ func (p *KvProvider) LoadAccounts(od *ab.OperatorData) error {
 				Token: string(v),
 			},
 		}
-		ac, err := ab.DecodeAccountClaimsWithResolver(a.Token, od.Claim.ResolveKey)
+		ac, err := parseAs[*jwt.AccountClaims](a.Token)
 		if err != nil {
 			return err
-		}
-		if !od.Claim.DidSign(ac) {
-			return fmt.Errorf("account %q is not signed by parent operator %q", ac.Name, od.Claim.Name)
 		}
 		a.Modified = false
 		a.Claim = ac
@@ -333,12 +330,8 @@ func (p *KvProvider) LoadUsers(ad *ab.AccountData) error {
 				Token: string(v),
 			},
 		}
-		uc, err := ab.DecodeUserClaimsForAccount(u.Token, ad.Claim)
+		uc, err := parseAs[*jwt.UserClaims](u.Token)
 		if err != nil {
-			return err
-		}
-		opStrict := ad.Operator != nil && ad.Operator.Claim != nil && ad.Operator.Claim.StrictSigningKeyUsage
-		if err := ab.ValidateUserClaimForAccount(ad.Claim, uc, opStrict); err != nil {
 			return err
 		}
 		u.Claim = uc
@@ -357,6 +350,22 @@ func (p *KvProvider) LoadUsers(ad *ab.AccountData) error {
 		ad.UserDatas = append(ad.UserDatas, u)
 	}
 	return nil
+}
+
+// parseAs parses a stored JWT without verifying it, as nsc loads its store:
+// entities whose signer was rotated out still load and can be re-signed or
+// deleted. trust is checked when JWTs are issued.
+func parseAs[T jwt.Claims](token string) (T, error) {
+	var zero T
+	ut, err := jwt.ParseUnverified(strings.TrimSpace(token))
+	if err != nil {
+		return zero, err
+	}
+	c, ok := ut.UnverifiedClaims().(T)
+	if !ok {
+		return zero, fmt.Errorf("expected %T, got %s jwt", zero, ut.Type())
+	}
+	return c, nil
 }
 
 func (p *KvProvider) GetKey(pk string) (*ab.Key, error) {
