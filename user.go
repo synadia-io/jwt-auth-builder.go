@@ -81,7 +81,11 @@ func (u *UserData) update() error {
 	issuer := u.Claim.Issuer
 	k, signingKey, err := u.AccountData.getKey(issuer)
 	if err != nil {
-		return err
+		if !u.AccountData.Key.Matches(issuer) && !u.AccountData.Claim.SigningKeys.Contains(issuer) {
+			// rotated out by another tool: the builder can't re-sign it
+			return fmt.Errorf("user %q is issued by %q, which is no longer a key of account %q: re-sign the user with a current account key, or delete it", u.Name(), CanonicalKeyID(issuer), u.AccountData.Name())
+		}
+		return fmt.Errorf("user %q: the private key of issuer %q is not available", u.Name(), CanonicalKeyID(issuer))
 	}
 	if err := u.AccountData.requireSigningKey(signingKey, "users"); err != nil {
 		return err
