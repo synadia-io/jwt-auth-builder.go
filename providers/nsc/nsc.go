@@ -278,7 +278,7 @@ func nscName(n string) string {
 }
 
 // checkNames rejects names of new and modified entities that nsc can't
-// store, before any key or jwt is written.
+// store. Store runs it over every operator before any key or jwt is written.
 func checkNames(o *authb.OperatorData) error {
 	check := func(kind string, n string) error {
 		if err := store.ValidName(nscName(n)); err != nil {
@@ -309,13 +309,15 @@ func checkNames(o *authb.OperatorData) error {
 }
 
 func (a *NscProvider) Store(operators []*authb.OperatorData) error {
-	liveKeyIDs := authb.LiveKeyIDs(operators)
+	// check every name before any key or jwt is written, for all operators
 	for _, o := range operators {
-		var err error
-		// check names before any key or jwt is written
 		if err := checkNames(o); err != nil {
 			return err
 		}
+	}
+	liveKeyIDs := authb.LiveKeyIDs(operators)
+	for _, o := range operators {
+		var err error
 		ks := store.NewKeyStore(o.EntityName)
 		removeIfUnused := func(id string) error {
 			cid := authb.CanonicalKeyID(id)

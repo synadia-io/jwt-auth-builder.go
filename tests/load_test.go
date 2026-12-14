@@ -183,3 +183,35 @@ func (t *ProviderSuite) Test_NscRejectsInvalidNames() {
 		t.True(os.IsNotExist(err), e.Name())
 	}
 }
+
+// a bad name in a later operator fails the commit before an earlier operator
+// writes anything
+func (t *ProviderSuite) Test_NscInvalidNameInLaterOperatorWritesNothing() {
+	if t.Kind != NscProvider {
+		t.T().Skip("names are only paths in the nsc store")
+	}
+	ts := t.Store.(*NscStore)
+	auth, err := authb.NewAuth(t.Provider)
+	t.Require().NoError(err)
+	o1, err := auth.Operators().Add("O1")
+	t.Require().NoError(err)
+	_, err = o1.Accounts().Add("A")
+	t.Require().NoError(err)
+	t.Require().NoError(auth.Commit())
+
+	// O1 is modified first, then O2 has a name nsc can't store
+	b, err := o1.Accounts().Add("B")
+	t.Require().NoError(err)
+	o2, err := auth.Operators().Add("O2")
+	t.Require().NoError(err)
+	_, err = o2.Accounts().Add("x/y")
+	t.Require().NoError(err)
+
+	err = auth.Commit()
+	t.Require().Error(err)
+	t.Contains(err.Error(), "invalid account name")
+	t.False(t.Store.AccountExists("O1", "B"))
+	t.False(ts.KeyExists(b.Subject()))
+	t.False(t.Store.OperatorExists("O2"))
+	t.False(ts.KeyExists(o2.Subject()))
+}
