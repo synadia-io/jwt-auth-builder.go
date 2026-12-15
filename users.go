@@ -94,18 +94,8 @@ func (a *UsersImpl) add(name string, k *Key, signingKey bool, uk *Key) (User, er
 		return nil, err
 	}
 	a.accountData.UserDatas = append(a.accountData.UserDatas, d)
-	// Remove any pending deletion for the same user name or subject so a
-	// delete-then-re-add within one transaction does not delete the new user on Commit().
-	if len(a.accountData.DeletedUsers) > 0 {
-		kept := a.accountData.DeletedUsers[:0]
-		for _, du := range a.accountData.DeletedUsers {
-			if du.EntityName == d.EntityName || (du.Claim != nil && du.Claim.Subject == d.Claim.Subject) {
-				continue
-			}
-			kept = append(kept, du)
-		}
-		a.accountData.DeletedUsers = kept
-	}
+	// pending deletions are kept even when the name or subject is reused: each
+	// provider skips a deletion whose storage key a live user now holds.
 	if !d.Ephemeral {
 		a.accountData.Operator.AddedKeys = append(a.accountData.Operator.AddedKeys, uk)
 	}
