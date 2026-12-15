@@ -11,9 +11,13 @@ type UsersImpl struct {
 	accountData *AccountData
 }
 
-func (a *UsersImpl) Add(name string, key string) (User, error) {
+func (a *UsersImpl) Add(name string, key string, opts ...UserOptions) (User, error) {
 	if a.accountData.BaseData.readOnly {
 		return nil, fmt.Errorf("account is read-only")
+	}
+	opt, err := oneOpt("UserOptions", opts)
+	if err != nil {
+		return nil, err
 	}
 	k, signingKey, err := a.accountData.signerKey(key, "users")
 	if err != nil {
@@ -23,7 +27,12 @@ func (a *UsersImpl) Add(name string, key string) (User, error) {
 	if alg == nkeys.AlgUnknown {
 		alg = a.accountData.Algorithm()
 	}
-	uk, err := newKeyWithAlg(a.accountData.Operator.SigningService, nkeys.PrefixByteUser, alg)
+	if opt.Algorithm != nil {
+		if err := checkAlgBinding(*opt.Algorithm, alg, "user"); err != nil {
+			return nil, err
+		}
+	}
+	uk, err := newEntityKey(a.accountData.Operator.SigningService, nkeys.PrefixByteUser, alg, opt.Algorithm)
 	if err != nil {
 		return nil, err
 	}
