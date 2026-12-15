@@ -56,11 +56,7 @@ func (b *revocations) checkKey(key string) (string, error) {
 	if key == "*" {
 		return "*", nil
 	}
-	pk, err := KeyFrom(key, b.data.getRevocationPrefix())
-	if err != nil {
-		return "", err
-	}
-	return pk.Public, nil
+	return CanonicalIDFor(key, b.data.getRevocationPrefix())
 }
 
 func (b *revocations) add(r RevocationEntry) error {

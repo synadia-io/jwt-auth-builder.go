@@ -74,7 +74,7 @@ func (t *ProviderSuite) Test_ImportNameSubject() {
 	t.NoError(err)
 	t.NotNil(im)
 	t.Equal("x", im.Name())
-	t.Equal(ak.Public, im.Account())
+	t.Equal(ak.ID, im.Account())
 	t.Equal("q", im.Subject())
 
 	akk := t.AccountKey()
@@ -95,7 +95,7 @@ func (t *ProviderSuite) Test_ImportNameSubject() {
 	t.NoError(err)
 	t.NotNil(s)
 	t.Equal("s", s.Name())
-	t.Equal(ak.Public, s.Account())
+	t.Equal(ak.ID, s.Account())
 	t.Equal("t.>", s.Subject())
 
 	t.NoError(s.SetName("ss"))

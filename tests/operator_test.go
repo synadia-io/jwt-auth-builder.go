@@ -41,7 +41,7 @@ func (t *ProviderSuite) Test_OperatorBasics() {
 
 	key := t.Store.GetKey(oc.Subject)
 	t.NotNil(key)
-	t.Equal(oc.Subject, key.Public)
+	t.Equal(oc.Subject, key.ID)
 }
 
 func (t *ProviderSuite) Test_SkUpdate() {
@@ -240,19 +240,22 @@ func (t *ProviderSuite) Test_OperatorSignClaim() {
 	sk, err := o.SigningKeys().Add()
 	t.NoError(err)
 
+	od := o.(*authb.OperatorData)
 	gc := jwt.NewGenericClaims(o.Subject())
 	gc.Name = "t"
 	gc.Data["testing"] = "foo"
 	token, err := o.IssueClaim(gc, "")
 	t.NoError(err)
-	gc, err = jwt.DecodeGeneric(token)
+	dec, err := jwt.DecodeWithResolver(token, od.Claim.ResolveKey)
 	t.NoError(err)
+	gc = dec.(*jwt.GenericClaims)
 	t.Equal(gc.Issuer, o.Subject())
 
 	token, err = o.IssueClaim(gc, sk)
 	t.NoError(err)
-	gc, err = jwt.DecodeGeneric(token)
+	dec, err = jwt.DecodeWithResolver(token, od.Claim.ResolveKey)
 	t.NoError(err)
+	gc = dec.(*jwt.GenericClaims)
 	t.Equal(gc.Issuer, sk)
 
 	k, err := auth.NewKey(nkeys.PrefixByteUser)
@@ -316,8 +319,8 @@ func (t *ProviderSuite) Test_OperatorImport() {
 	o, err = auth.Operators().Get("O")
 	t.NoError(err)
 	t.NotNil(o)
-	t.Equal(kp.Public, o.Subject())
-	t.Equal(skp.Public, o.SigningKeys().List()[0])
+	t.Equal(kp.ID, o.Subject())
+	t.Equal(skp.ID, o.SigningKeys().List()[0])
 }
 
 func (t *ProviderSuite) Test_Export() {

@@ -56,13 +56,13 @@ func (t *ProviderSuite) Test_ExportRevocationRequiresAccountToken() {
 	t.NoError(err)
 	revocations := service.Revocations().List()
 	t.Len(revocations, 1)
-	t.Equal(ak.Public, revocations[0].PublicKey())
+	t.Equal(ak.ID, revocations[0].PublicKey())
 
 	stream, err = a.Exports().Streams().Get("t.>")
 	t.NoError(err)
 	revocations = stream.Revocations().List()
 	t.Len(revocations, 1)
-	t.Equal(ak.Public, revocations[0].PublicKey())
+	t.Equal(ak.ID, revocations[0].PublicKey())
 }
 
 func (t *ProviderSuite) Test_ExportRevocationWildCardIsAllowed() {

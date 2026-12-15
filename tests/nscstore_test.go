@@ -34,14 +34,29 @@ func (ts *NscStore) KeysDir() string {
 	return filepath.Join(ts.root, home.KeysSubDirName)
 }
 
+func (ts *NscStore) KeyPath(k string) string {
+	id := authb.CanonicalKeyID(k)
+	if len(id) < 3 {
+		return ""
+	}
+	if len(id) > 6 && id[1:3] == "PQ" {
+		return filepath.Join(ts.KeysDir(), store.KeysDir, id[:1], id[1:4], id[4:6], fmt.Sprintf("%s%s", id, store.NKeyExtension))
+	}
+	return filepath.Join(ts.KeysDir(), store.KeysDir, id[:1], id[1:3], fmt.Sprintf("%s%s", id, store.NKeyExtension))
+}
+
 func (ts *NscStore) KeyExists(k string) bool {
-	fp := filepath.Join(ts.KeysDir(), store.KeysDir, k[:1], k[1:3], fmt.Sprintf("%s%s", k, store.NKeyExtension))
+	fp := ts.KeyPath(k)
+	if fp == "" {
+		return false
+	}
 	_, err := os.Stat(fp)
 	return err == nil
 }
 
 func (ts *NscStore) GetKey(k string) *authb.Key {
-	fp := filepath.Join(ts.KeysDir(), store.KeysDir, k[:1], k[1:3], fmt.Sprintf("%s%s", k, store.NKeyExtension))
+	fp := ts.KeyPath(k)
+	require.NotEmpty(ts.t, fp)
 	d, err := os.ReadFile(fp)
 	require.NoError(ts.t, err)
 	key, err := authb.KeyFrom(string(d))
@@ -71,10 +86,11 @@ func (ts *NscStore) AccountExists(operator string, name string) bool {
 }
 
 func (ts *NscStore) GetAccount(operator string, name string) *jwt.AccountClaims {
+	oc := ts.GetOperator(operator)
 	fp := filepath.Join(ts.StoresDir(), operator, store.Accounts, name, store.JwtName(name))
 	d, err := os.ReadFile(fp)
 	require.NoError(ts.t, err)
-	ac, err := jwt.DecodeAccountClaims(string(d))
+	ac, err := authb.DecodeAccountClaimsWithResolver(string(d), oc.ResolveKey)
 	require.NoError(ts.t, err)
 	return ac
 }
@@ -86,16 +102,18 @@ func (ts *NscStore) UserExists(operator string, account string, name string) boo
 }
 
 func (ts *NscStore) GetUser(operator string, account string, name string) *jwt.UserClaims {
+	ac := ts.GetAccount(operator, account)
 	fp := filepath.Join(ts.StoresDir(), operator, store.Accounts, account, store.Users, store.JwtName(name))
 	d, err := os.ReadFile(fp)
 	require.NoError(ts.t, err)
-	uc, err := jwt.DecodeUserClaims(string(d))
+	uc, err := authb.DecodeUserClaimsForAccount(string(d), ac)
 	require.NoError(ts.t, err)
 	return uc
 }
 
 func (ts *NscStore) DeleteKey(k string) {
-	fp := filepath.Join(ts.KeysDir(), store.KeysDir, k[:1], k[1:3], fmt.Sprintf("%s%s", k, store.NKeyExtension))
+	fp := ts.KeyPath(k)
+	require.NotEmpty(ts.t, fp)
 	require.NoError(ts.t, os.Remove(fp))
 }
 

@@ -212,21 +212,22 @@ func (b *baseExportImpl) GenerateActivationForSubject(account string, issuer str
 	if subject == "" {
 		return "", fmt.Errorf("subject cannot be empty")
 	}
-	key, err := KeyFrom(account, nkeys.PrefixByteAccount)
+	accID, err := CanonicalIDFor(account, nkeys.PrefixByteAccount)
 	if err != nil {
 		return "", err
 	}
-	ac := jwt.NewActivationClaims(key.Public)
+	ac := jwt.NewActivationClaims(accID)
 	ac.ImportSubject = jwt.Subject(subject)
 	ac.ImportType = b.export.Type
 
-	k, signingKey, err := b.data.getKey(issuer)
+	k, signingKey, err := b.data.signerKey(issuer, "activation tokens")
 	if err != nil {
 		return "", err
 	}
-	if signingKey {
-		ac.IssuerAccount = b.data.Claim.Subject
+	if _, scoped := b.data.ScopedSigningKeys().Contains(k.Public); scoped {
+		return "", fmt.Errorf("scoped signing key %q cannot issue activation tokens", k.ID)
 	}
+	ac.IssuerAccount = b.data.issuerAccountFor(k, signingKey)
 	return b.data.Operator.SigningService.Sign(ac, k)
 }
 

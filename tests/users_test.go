@@ -313,7 +313,7 @@ func (t *ProviderSuite) Test_Creds() {
 	t.NoError(err)
 	s, err := jwt.ParseDecoratedJWT(creds)
 	t.NoError(err)
-	uc, err := jwt.DecodeUserClaims(s)
+	uc, err := authb.DecodeUserClaimsForAccount(s, a.(*authb.AccountData).Claim)
 	t.NoError(err)
 	t.True(uc.ClaimsData.Expires > 0)
 
@@ -402,7 +402,7 @@ func (t *ProviderSuite) Test_UsersAddedPermsSave() {
 	token, err := jwt.ParseDecoratedJWT(creds)
 	t.NoError(err)
 
-	uc, err := jwt.DecodeUserClaims(token)
+	uc, err := authb.DecodeUserClaimsForAccount(token, a.(*authb.AccountData).Claim)
 	t.NoError(err)
 	t.Contains(uc.Permissions.Pub.Allow, "foo")
 	t.Contains(uc.Permissions.Pub.Allow, "bar")
@@ -496,7 +496,7 @@ func (t *ProviderSuite) Test_AddEphemeralUserWithIdentity() {
 
 	u, err := a.Users().AddWithIdentity("U", "", uk.Public)
 	t.NoError(err)
-	t.Equal(u.Subject(), uk.Public)
+	t.Equal(u.Subject(), uk.ID)
 	t.True(u.(*authb.UserData).Ephemeral)
 
 	// should fail creds
@@ -529,7 +529,7 @@ func (t *ProviderSuite) Test_AddWithIdentity() {
 
 	u, err := a.Users().AddWithIdentity("U", "", string(uk.Seed))
 	t.NoError(err)
-	t.Equal(u.Subject(), uk.Public)
+	t.Equal(u.Subject(), uk.ID)
 	t.False(u.(*authb.UserData).Ephemeral)
 
 	t.NoError(auth.Commit())

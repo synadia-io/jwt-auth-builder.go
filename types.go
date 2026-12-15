@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nkeys"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -71,6 +72,9 @@ type OperatorData struct {
 	AddedKeys []*Key `json:"-"`
 	// List of deleted keys related to the operator entity tree
 	DeletedKeys []string `json:"-"`
+	// ReplacedSubjects tracks superseded operator subjects (after Reissue)
+	// so providers keyed by subject can remove stale entries on Store().
+	ReplacedSubjects []string `json:"-"`
 
 	SigningService IssuingService `json:"-"`
 }
@@ -87,35 +91,110 @@ func (o *OperatorData) MarshalJSON() ([]byte, error) {
 	})
 }
 
+type rawUserDataJSON struct {
+	BaseData
+}
+
+type rawAccountDataJSON struct {
+	BaseData
+	AccountsSigningKeys []*Key             `json:"signingKeys"`
+	Users               []*rawUserDataJSON `json:"users"`
+}
+
 func (o *OperatorData) UnmarshalJSON(data []byte) error {
 	var v struct {
 		BaseData
-		OperatorSigningKeys []*Key         `json:"signingKeys"`
-		Accounts            []*AccountData `json:"accounts"`
+		OperatorSigningKeys []*Key                `json:"signingKeys"`
+		Accounts            []*rawAccountDataJSON `json:"accounts"`
 	}
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
 	}
-	o.BaseData = v.BaseData
-	o.OperatorSigningKeys = v.OperatorSigningKeys
-	o.AccountDatas = v.Accounts
-	if len(o.OperatorSigningKeys) > 0 {
-		o.AddedKeys = append(o.AddedKeys, o.OperatorSigningKeys...)
-	}
-	for _, ad := range o.AccountDatas {
-		ad.Operator = o
-		o.AddedKeys = append(o.AddedKeys, ad.Key)
-		if len(ad.AccountSigningKeys) > 0 {
-			o.AddedKeys = append(o.AddedKeys, ad.AccountSigningKeys...)
-		}
-		for _, ud := range ad.UserDatas {
-			o.AddedKeys = append(o.AddedKeys, ud.Key)
-		}
-	}
-	oc, err := jwt.DecodeOperatorClaims(o.Token)
+	oc, err := jwt.DecodeOperatorClaims(v.Token)
 	if err != nil {
 		return err
 	}
+	if v.Key == nil || !v.Key.Matches(oc.Subject) {
+		return errors.New("operator key does not match operator JWT subject")
+	}
+	accounts := make([]*AccountData, 0, len(v.Accounts))
+	var addedKeys []*Key
+	if len(v.Key.Seed) > 0 {
+		addedKeys = append(addedKeys, v.Key)
+	}
+	for _, sk := range v.OperatorSigningKeys {
+		if sk == nil || !oc.HasSigningKey(sk.ID) {
+			return errors.New("operator signing key is not listed in operator JWT")
+		}
+		if len(sk.Seed) > 0 {
+			addedKeys = append(addedKeys, sk)
+		}
+	}
+	for _, ra := range v.Accounts {
+		if ra == nil {
+			return errors.New("account entry is null")
+		}
+		ac, err := DecodeAccountClaimsWithResolver(ra.Token, oc.ResolveKey)
+		if err != nil {
+			return err
+		}
+		if !oc.DidSign(ac) {
+			return errors.New("account JWT was not signed by parent operator")
+		}
+		if ra.Key == nil || !ra.Key.Matches(ac.PrincipalID()) {
+			return errors.New("account key does not match account JWT principal key")
+		}
+		ad := &AccountData{
+			BaseData:           ra.BaseData,
+			Operator:           o,
+			AccountSigningKeys: ra.AccountsSigningKeys,
+			Claim:              ac,
+		}
+		ad.Modified = true
+		if len(ad.Key.Seed) > 0 {
+			addedKeys = append(addedKeys, ad.Key)
+		}
+		for _, sk := range ad.AccountSigningKeys {
+			if sk == nil || !ac.SigningKeys.Contains(sk.ID) {
+				return errors.New("account signing key is not listed in account JWT")
+			}
+			if len(sk.Seed) > 0 {
+				addedKeys = append(addedKeys, sk)
+			}
+		}
+		for _, ru := range ra.Users {
+			if ru == nil {
+				return errors.New("user entry is null")
+			}
+			uc, err := DecodeUserClaimsForAccount(ru.Token, ac)
+			if err != nil {
+				return err
+			}
+			if err := ValidateUserClaimForAccount(ac, uc, oc.StrictSigningKeyUsage); err != nil {
+				return err
+			}
+			if ru.Key == nil || !ru.Key.Matches(uc.Subject) {
+				return errors.New("user key does not match user JWT subject")
+			}
+			ud := &UserData{
+				BaseData:    ru.BaseData,
+				AccountData: ad,
+				Claim:       uc,
+				Ephemeral:   len(ru.Key.Seed) == 0,
+			}
+			ud.Modified = true
+			ud.RejectEdits = ud.IsScoped()
+			ad.UserDatas = append(ad.UserDatas, ud)
+			if !ud.Ephemeral {
+				addedKeys = append(addedKeys, ud.Key)
+			}
+		}
+		accounts = append(accounts, ad)
+	}
+	o.BaseData = v.BaseData
+	o.OperatorSigningKeys = v.OperatorSigningKeys
+	o.AccountDatas = accounts
+	o.AddedKeys = append(o.AddedKeys, addedKeys...)
 	o.Claim = oc
 	o.Modified = true
 	return nil
@@ -150,25 +229,66 @@ func (a *AccountData) MarshalJSON() ([]byte, error) {
 }
 
 func (a *AccountData) UnmarshalJSON(data []byte) error {
-	var v struct {
-		BaseData
-		AccountsSigningKeys []*Key      `json:"signingKeys"`
-		Users               []*UserData `json:"users"`
-	}
+	var v rawAccountDataJSON
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
+	}
+	var resolver jwt.KeyResolver
+	opStrict := false
+	if a.Operator != nil {
+		resolver = a.Operator.resolveKey
+		if a.Operator.Claim != nil {
+			opStrict = a.Operator.Claim.StrictSigningKeyUsage
+		}
+	}
+	ac, err := DecodeAccountClaimsWithResolver(v.Token, resolver)
+	if err != nil {
+		a.Claim = nil
+		return err
+	}
+	if a.Operator != nil && a.Operator.Claim != nil && !a.Operator.Claim.DidSign(ac) {
+		a.Claim = nil
+		return errors.New("account JWT was not signed by parent operator")
+	}
+	if v.Key == nil || !v.Key.Matches(ac.PrincipalID()) {
+		a.Claim = nil
+		return errors.New("account key does not match account JWT principal key")
+	}
+	tempAccount := &AccountData{Claim: ac}
+	users := make([]*UserData, 0, len(v.Users))
+	for _, ru := range v.Users {
+		if ru == nil {
+			a.Claim = nil
+			return errors.New("user entry is null")
+		}
+		uc, err := DecodeUserClaimsForAccount(ru.Token, ac)
+		if err != nil {
+			a.Claim = nil
+			return err
+		}
+		if err := ValidateUserClaimForAccount(ac, uc, opStrict); err != nil {
+			a.Claim = nil
+			return err
+		}
+		if ru.Key == nil || !ru.Key.Matches(uc.Subject) {
+			a.Claim = nil
+			return errors.New("user key does not match user JWT subject")
+		}
+		ud := &UserData{
+			BaseData:    ru.BaseData,
+			AccountData: tempAccount,
+			Claim:       uc,
+			Ephemeral:   len(ru.Key.Seed) == 0,
+		}
+		ud.Modified = true
+		ud.RejectEdits = ud.IsScoped()
+		ud.AccountData = a
+		users = append(users, ud)
 	}
 	a.BaseData = v.BaseData
 	a.Modified = true
 	a.AccountSigningKeys = v.AccountsSigningKeys
-	a.UserDatas = v.Users
-	for _, ud := range a.UserDatas {
-		ud.AccountData = a
-	}
-	ac, err := jwt.DecodeAccountClaims(a.Token)
-	if err != nil {
-		return err
-	}
+	a.UserDatas = users
 	a.Claim = ac
 	return nil
 }
@@ -190,20 +310,71 @@ func (u *UserData) MarshalJSON() ([]byte, error) {
 }
 
 func (u *UserData) UnmarshalJSON(data []byte) error {
-	var v struct {
-		BaseData
-	}
+	var v rawUserDataJSON
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
 	}
-	u.BaseData = v.BaseData
-	uc, err := jwt.DecodeUserClaims(u.Token)
+	var resolver jwt.KeyResolver
+	if u.AccountData != nil {
+		resolver = u.AccountData.resolveKey
+	}
+	uc, err := DecodeUserClaimsWithResolver(v.Token, resolver)
 	if err != nil {
+		u.Claim = nil
 		return err
 	}
+	if u.AccountData != nil && u.AccountData.Claim != nil {
+		opStrict := u.AccountData.Operator != nil && u.AccountData.Operator.Claim != nil && u.AccountData.Operator.Claim.StrictSigningKeyUsage
+		if err := ValidateUserClaimForAccount(u.AccountData.Claim, uc, opStrict); err != nil {
+			u.Claim = nil
+			return err
+		}
+	}
+	if v.Key == nil || !v.Key.Matches(uc.Subject) {
+		u.Claim = nil
+		return errors.New("user key does not match user JWT subject")
+	}
+	u.BaseData = v.BaseData
 	u.Claim = uc
+	u.Ephemeral = len(v.Key.Seed) == 0
 	u.Modified = true
+	u.RejectEdits = u.IsScoped()
 	return nil
+}
+
+// ReissueOperatorOptions configures Operator.Reissue.
+type ReissueOperatorOptions struct {
+	// Algorithm selects the algorithm for the newly generated operator key when
+	// NewKey is nil. When nil, the current operator's algorithm is preserved.
+	Algorithm *nkeys.Alg
+	// ConvertToSigningKey retains the outgoing operator identity key as a signing
+	// key (allowing existing accounts to remain valid across a rolling server
+	// restart with the reissued Operator JWT) instead of re-signing all accounts
+	// with the new operator key.
+	// When nil, defaults to true.
+	ConvertToSigningKey *bool
+	// Force permits lost-key disaster recovery when the outgoing operator root
+	// private seed is unavailable (defaults ConvertToSigningKey to false). Cannot
+	// be combined with a PQ-to-classical downgrade or promoting an existing signing key.
+	Force bool
+	// NewKey optionally supplies the replacement operator keypair (must include private seed).
+	NewKey *Key
+}
+
+// ReissueAccountOptions configures Account.Reissue (immutable-subject principal key rotation).
+type ReissueAccountOptions struct {
+	// Algorithm selects the post-quantum algorithm for the newly generated
+	// principal account key when NewKey is nil. When nil, defaults to the
+	// account's current PQ algorithm or AlgMLDSA44.
+	Algorithm *nkeys.Alg
+	// KeepPreviousSigningKey retains the outgoing account principal key as an
+	// unscoped signing key so existing users/callouts keep working during migration.
+	// When nil, defaults to false if either Operator.StrictSigningKeyUsage() or
+	// Account.StrictSigningKeyUsage() is enabled, and true otherwise. Setting this
+	// to true while strict signing key usage is enabled returns an error.
+	KeepPreviousSigningKey *bool
+	// NewKey optionally supplies the replacement PQ account principal keypair (must include private seed).
+	NewKey *Key
 }
 
 // Operators is an interface for managing operators
@@ -212,6 +383,8 @@ type Operators interface {
 	List() []Operator
 	// Add creates a new Operator with the specified name
 	Add(name string) (Operator, error)
+	// AddWithAlg creates a new Operator with the specified name and key algorithm
+	AddWithAlg(name string, alg nkeys.Alg) (Operator, error)
 	// Get returns an Operator by name or matching the specified ID
 	Get(name string) (Operator, error)
 	// Delete an Operator by name or matching the specified ID
@@ -265,6 +438,16 @@ type Operator interface {
 	Tags() Tags
 	// IssueClaim issues the specified jwt.Claim using the specified operator key
 	IssueClaim(claim jwt.Claims, key string) (string, error)
+	// Algorithm returns the signing algorithm of the operator's identity key
+	Algorithm() nkeys.Alg
+	// StrictSigningKeyUsage reports whether the operator requires signing keys
+	StrictSigningKeyUsage() bool
+	// SetStrictSigningKeyUsage enables or disables operator-wide strict signing key usage
+	SetStrictSigningKeyUsage(tf bool) error
+	// Reissue rotates the operator identity key and returns the newly encoded
+	// Operator JWT (retaining the outgoing key in SigningKeys when
+	// ConvertToSigningKey is true).
+	Reissue(opts ReissueOperatorOptions) (string, error)
 }
 
 // Accounts is an interface for managing accounts
@@ -354,6 +537,15 @@ type Account interface {
 	// An empty string or "system" denotes traffic through the system account (the default).
 	// "owner" denotes traffic through this account.
 	ClusterTraffic() string
+	// Algorithm returns the signing algorithm of the account's active principal key
+	Algorithm() nkeys.Alg
+	// StrictSigningKeyUsage reports whether the account requires signing keys for users/activations
+	StrictSigningKeyUsage() bool
+	// SetStrictSigningKeyUsage enables or disables per-account strict signing key usage
+	SetStrictSigningKeyUsage(tf bool) error
+	// Reissue rotates the account's active principal key to a post-quantum key while keeping
+	// its Subject immutable, and returns the newly encoded Account JWT.
+	Reissue(opts ReissueAccountOptions) (string, error)
 }
 
 type SubjectMappings interface {
@@ -426,6 +618,8 @@ type User interface {
 	JWT() string
 	// Tags returns an object that you can use to manage tags for the account
 	Tags() Tags
+	// Algorithm returns the signing algorithm of the user's identity key
+	Algorithm() nkeys.Alg
 
 	UserLimits
 }
