@@ -342,49 +342,78 @@ func (u *UserData) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// ReissueOperatorOptions configures Operator.Reissue.
-type ReissueOperatorOptions struct {
-	// Algorithm selects the algorithm for the newly generated operator key when
-	// NewKey is nil. When nil, the current operator's algorithm is preserved.
+// ReissueOptions configures Operator.Reissue and Account.Reissue.
+type ReissueOptions struct {
+	// Algorithm selects the algorithm for the newly generated identity key when
+	// NewKey is nil, and is honored exactly. When nil, an operator keeps its
+	// current algorithm, and an account keeps its current post-quantum algorithm
+	// or uses AlgMLDSA44. An account's new key must be post-quantum.
 	Algorithm *nkeys.Alg
-	// ConvertToSigningKey retains the outgoing operator identity key as a signing
-	// key (allowing existing accounts to remain valid across a rolling server
-	// restart with the reissued Operator JWT) instead of re-signing all accounts
-	// with the new operator key.
-	// When nil, defaults to true.
-	ConvertToSigningKey *bool
-	// Force permits lost-key disaster recovery when the outgoing operator root
-	// private seed is unavailable (defaults ConvertToSigningKey to false). Cannot
-	// be combined with a PQ-to-classical downgrade or promoting an existing signing key.
-	Force bool
-	// NewKey optionally supplies the replacement operator keypair (must include private seed).
+	// NewKey optionally supplies the replacement keypair (must include the private
+	// seed). For an account it must be post-quantum.
 	NewKey *Key
+	// ConvertToSigningKey retains the outgoing identity key as a signing key so
+	// that what it signed stays valid during the migration.
+	//
+	// Operator: the outgoing key becomes an operator signing key, so existing
+	// accounts stay valid across a rolling server restart with the reissued
+	// Operator JWT, instead of re-signing every account with the new key. When
+	// nil, defaults to true (false when Force is used without the outgoing seed).
+	//
+	// Account: the outgoing principal key becomes an unscoped account signing key,
+	// so existing users and callouts keep working, instead of re-signing users it
+	// issued with the new key. When nil, defaults to false if either
+	// Operator.StrictSigningKeyUsage() or Account.StrictSigningKeyUsage() is
+	// enabled, and true otherwise. Setting it to true while strict signing key
+	// usage is enabled returns an error.
+	ConvertToSigningKey *bool
+	// Force (operator only) permits lost-key disaster recovery when the outgoing
+	// operator root private seed is unavailable (defaults ConvertToSigningKey to
+	// false). Cannot be combined with a PQ-to-classical downgrade or promoting an
+	// existing signing key. Account.Reissue returns an error when Force is set.
+	Force bool
 }
 
-// ReissueAccountOptions configures Account.Reissue (immutable-subject principal key rotation).
-type ReissueAccountOptions struct {
-	// Algorithm selects the post-quantum algorithm for the newly generated
-	// principal account key when NewKey is nil. When nil, defaults to the
-	// account's current PQ algorithm or AlgMLDSA44.
+// OperatorOptions configures Operators().Add. At most one value may be passed.
+type OperatorOptions struct {
+	// Algorithm selects the operator key algorithm and is honored exactly.
+	// When nil, Options.Algorithm or the library default is used.
 	Algorithm *nkeys.Alg
-	// KeepPreviousSigningKey retains the outgoing account principal key as an
-	// unscoped signing key so existing users/callouts keep working during migration.
-	// When nil, defaults to false if either Operator.StrictSigningKeyUsage() or
-	// Account.StrictSigningKeyUsage() is enabled, and true otherwise. Setting this
-	// to true while strict signing key usage is enabled returns an error.
-	KeepPreviousSigningKey *bool
-	// NewKey optionally supplies the replacement PQ account principal keypair (must include private seed).
-	NewKey *Key
+}
+
+// AccountOptions configures Accounts().Add. At most one value may be passed.
+type AccountOptions struct {
+	// Algorithm selects the account key algorithm and is honored exactly.
+	// When nil, the operator's algorithm is used. A post-quantum account
+	// requires a post-quantum operator signer.
+	Algorithm *nkeys.Alg
+}
+
+// UserOptions configures Users().Add. At most one value may be passed.
+type UserOptions struct {
+	// Algorithm selects the user key algorithm and is honored exactly.
+	// When nil, the signer's algorithm is used. A post-quantum user
+	// requires a post-quantum signer; an Ed25519 user under a post-quantum
+	// signer is allowed (for clients without ML-DSA support).
+	Algorithm *nkeys.Alg
+}
+
+// SigningKeyOptions configures SigningKeys().Add (operator and account) and
+// ScopedSigningKeys().AddScope. At most one value may be passed.
+type SigningKeyOptions struct {
+	// Algorithm selects the signing key algorithm and is honored exactly.
+	// When nil, the parent's algorithm is used. A post-quantum signing key
+	// requires a post-quantum parent (operator) or issuer (account).
+	Algorithm *nkeys.Alg
 }
 
 // Operators is an interface for managing operators
 type Operators interface {
 	// List returns a list of Operator
 	List() []Operator
-	// Add creates a new Operator with the specified name
-	Add(name string) (Operator, error)
-	// AddWithAlg creates a new Operator with the specified name and key algorithm
-	AddWithAlg(name string, alg nkeys.Alg) (Operator, error)
+	// Add creates a new Operator with the specified name. An optional
+	// OperatorOptions selects the key algorithm.
+	Add(name string, opts ...OperatorOptions) (Operator, error)
 	// Get returns an Operator by name or matching the specified ID
 	Get(name string) (Operator, error)
 	// Delete an Operator by name or matching the specified ID
@@ -447,13 +476,14 @@ type Operator interface {
 	// Reissue rotates the operator identity key and returns the newly encoded
 	// Operator JWT (retaining the outgoing key in SigningKeys when
 	// ConvertToSigningKey is true).
-	Reissue(opts ReissueOperatorOptions) (string, error)
+	Reissue(opts ReissueOptions) (string, error)
 }
 
 // Accounts is an interface for managing accounts
 type Accounts interface {
-	// Add creates a new Account with the specified name
-	Add(name string) (Account, error)
+	// Add creates a new Account with the specified name. An optional
+	// AccountOptions selects the key algorithm.
+	Add(name string, opts ...AccountOptions) (Account, error)
 	// Delete an Account by matching its name or subject
 	Delete(name string) error
 	// Get returns an Account by matching its name or subject
@@ -545,7 +575,8 @@ type Account interface {
 	SetStrictSigningKeyUsage(tf bool) error
 	// Reissue rotates the account's active principal key to a post-quantum key while keeping
 	// its Subject immutable, and returns the newly encoded Account JWT.
-	Reissue(opts ReissueAccountOptions) (string, error)
+	// Force is not supported and returns an error.
+	Reissue(opts ReissueOptions) (string, error)
 }
 
 type SubjectMappings interface {
@@ -575,8 +606,8 @@ type Users interface {
 	// the specified signer key. Note that you simply specify the public key
 	// you want to use for signing, and the key must be one of the account's
 	// signing keys. If the key is associated with a scope, the user will
-	// be a scoped user.
-	Add(name string, signer string) (User, error)
+	// be a scoped user. An optional UserOptions selects the key algorithm.
+	Add(name string, signer string, opts ...UserOptions) (User, error)
 	// AddWithIdentity creates user with the specified name and signed using
 	// the specified signer key.
 	// If the provided ID is only a public key the user will be ephemeral and will not stored,
@@ -932,8 +963,9 @@ type SigningKeys interface {
 type Keys interface {
 	// Add creates a new signing key returning the public key that was generated. When
 	// adding an entity specify the public key and the library will locate the private
-	// key and sign it. Mutations to the entity will re-sign using the same key
-	Add() (string, error)
+	// key and sign it. Mutations to the entity will re-sign using the same key.
+	// An optional SigningKeyOptions selects the key algorithm.
+	Add(opts ...SigningKeyOptions) (string, error)
 	// Delete the signing key by matching its public key
 	Delete(string) (bool, error)
 	// Rotate the specified signing key with a new one. The new key will be used to
@@ -1107,16 +1139,17 @@ type ConnectionTimes interface {
 // ScopedKeys is an interface for managing scoped signing keys
 type ScopedKeys interface {
 	// Add creates a new signing key returning the public key that was generated. Note
-	// this is not a scoped key, but a general signing key
-	Add() (string, error)
+	// this is not a scoped key, but a general signing key. An optional
+	// SigningKeyOptions selects the key algorithm.
+	Add(opts ...SigningKeyOptions) (string, error)
 	// Delete the specified signing key and any underlying scope
 	Delete(string) (bool, error)
 	// Rotate the specified key with a new one. The old key is deleted and the new key
 	// is used to reissue any entities that were issued by the old key.
 	Rotate(string) (string, error)
 	// AddScope creates a new scope with the specified role, and associates it with
-	// a new signing key.
-	AddScope(role string) (ScopeLimits, error)
+	// a new signing key. An optional SigningKeyOptions selects the key algorithm.
+	AddScope(role string, opts ...SigningKeyOptions) (ScopeLimits, error)
 	// GetScope returns the scope associated with the specified key.
 	// Note that if the signing key is not scoped, it returns a not found error
 	GetScope(string) (ScopeLimits, error)

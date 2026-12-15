@@ -34,11 +34,11 @@ func (as *accountSigningKeys) List() []string {
 	return v
 }
 
-func (as *accountSigningKeys) Add() (string, error) {
+func (as *accountSigningKeys) Add(opts ...SigningKeyOptions) (string, error) {
 	if as.data.BaseData.readOnly {
 		return "", fmt.Errorf("account is read-only")
 	}
-	k, err := newKeyWithAlg(as.data.Operator.SigningService, nkeys.PrefixByteAccount, as.data.Algorithm())
+	k, err := as.newSigningKey(opts)
 	if err != nil {
 		return "", err
 	}
@@ -52,6 +52,22 @@ func (as *accountSigningKeys) Add() (string, error) {
 	as.data.AccountSigningKeys = append(as.data.AccountSigningKeys, k)
 	as.data.Operator.AddedKeys = append(as.data.Operator.AddedKeys, k)
 	return k.ID, nil
+}
+
+// newSigningKey creates a signing key for Add and AddScope: the account's
+// algorithm by default, or exactly the one the options name.
+func (as *accountSigningKeys) newSigningKey(opts []SigningKeyOptions) (*Key, error) {
+	opt, err := oneOpt("SigningKeyOptions", opts)
+	if err != nil {
+		return nil, err
+	}
+	if opt.Algorithm != nil {
+		// the account claim lists the key, so its issuer must be able to sign it
+		if err := checkAlgBinding(*opt.Algorithm, nkeys.Algorithm(as.data.Claim.Issuer), "account signing key"); err != nil {
+			return nil, err
+		}
+	}
+	return newEntityKey(as.data.Operator.SigningService, nkeys.PrefixByteAccount, as.data.Algorithm(), opt.Algorithm)
 }
 
 func (as *accountSigningKeys) ListRoles() []string {
@@ -77,11 +93,11 @@ func (as *accountSigningKeys) Contains(sk string) (bool, bool) {
 	return ok, scope != nil
 }
 
-func (as *accountSigningKeys) AddScope(role string) (ScopeLimits, error) {
+func (as *accountSigningKeys) AddScope(role string, opts ...SigningKeyOptions) (ScopeLimits, error) {
 	if as.data.BaseData.readOnly {
 		return nil, fmt.Errorf("account is read-only")
 	}
-	k, err := newKeyWithAlg(as.data.Operator.SigningService, nkeys.PrefixByteAccount, as.data.Algorithm())
+	k, err := as.newSigningKey(opts)
 	if err != nil {
 		return nil, err
 	}
