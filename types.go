@@ -510,7 +510,9 @@ type Account interface {
 	Name() string
 	// Subject returns the identity of the account
 	Subject() string
-	// Issuer returns the identity of the account issuer
+	// Issuer returns the identity of the account issuer. A post-quantum issuer
+	// is stored as its canonical ID, so compare it with CanonicalKeyID rather
+	// than with a full public key.
 	Issuer() string
 	// Users returns an interface for managing users in the account
 	Users() Users
@@ -645,8 +647,31 @@ type User interface {
 	Creds(expiry time.Duration) ([]byte, error)
 	// Issuer returns the issuer of the user. Typically, this will be the account's
 	// ID or a signing key. If it is a signing key, IssuerAccount will return the
-	// ID of the account owning the user
+	// ID of the account owning the user. A post-quantum issuer is stored as its
+	// canonical ID, so compare it with CanonicalKeyID rather than with a full
+	// public key.
 	Issuer() string
+	// SetIssuer re-signs the user with key, which must be the account's principal
+	// key or one of its signing keys, given as a full public key or canonical ID,
+	// and whose private key is available. An empty key selects the principal key.
+	// Passing Issuer() re-signs with the current signer (new iat/jti, nothing else
+	// changes). Refused: a post-quantum user under a classical signer, and the
+	// principal key under strict signing key usage. Scope rules: a user can move
+	// to a scoped key only if its permissions and limits are the zero value
+	// (clear them with SetUserPermissionLimits(jwt.UserPermissionLimits{})), and a
+	// scoped user can't move to an unscoped key, since empty claims there mean
+	// full account access. A user whose signer is no longer a key of the account
+	// and whose permissions are empty counts as scoped. Revocations are not
+	// changed, so a revoked user re-signed after its revocation time is valid
+	// again; revoke again or delete it to keep it out. On failure the user is
+	// unchanged.
+	SetIssuer(key string) error
+	// UserPermissionLimits returns the user's permissions and limits.
+	UserPermissionLimits() jwt.UserPermissionLimits
+	// SetUserPermissionLimits replaces the user's permissions and limits.
+	// SetUserPermissionLimits(jwt.UserPermissionLimits{}) clears them, as a move
+	// to a scoped signing key requires. Refused for a scoped user.
+	SetUserPermissionLimits(limits jwt.UserPermissionLimits) error
 	// IssuerAccount returns the ID of the account owning the user. Note that if not set,
 	// it returns Issuer
 	IssuerAccount() string
