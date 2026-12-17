@@ -299,6 +299,9 @@ type UserData struct {
 	RejectEdits bool
 	Claim       *jwt.UserClaims
 	Ephemeral   bool
+	// ReplacedSubjects tracks superseded user subjects (after Reissue) so
+	// providers keyed by subject can remove stale entries on Store().
+	ReplacedSubjects []string `json:"-"`
 }
 
 func (u *UserData) MarshalJSON() ([]byte, error) {
@@ -372,6 +375,17 @@ type ReissueOptions struct {
 	// false). Cannot be combined with a PQ-to-classical downgrade or promoting an
 	// existing signing key. Account.Reissue returns an error when Force is set.
 	Force bool
+}
+
+// ReissueUserOptions configures User.Reissue.
+type ReissueUserOptions struct {
+	// Algorithm selects the algorithm of the new user key when NewKey is nil,
+	// and is honored exactly. When nil, the signer's algorithm is used. A
+	// post-quantum user requires a post-quantum signer.
+	Algorithm *nkeys.Alg
+	// NewKey optionally supplies the new user keypair (must include the
+	// private seed). It must not be in use by another user.
+	NewKey *Key
 }
 
 // OperatorOptions configures Operators().Add. At most one value may be passed.
@@ -666,6 +680,16 @@ type User interface {
 	// again; revoke again or delete it to keep it out. On failure the user is
 	// unchanged.
 	SetIssuer(key string) error
+	// Reissue gives the user a new identity key, signed by its current issuer,
+	// and returns the new public key. Name, claims and issuer are kept; the
+	// subject changes, so the user needs new creds: call Creds() again.
+	// Creds files written elsewhere (e.g. by nsc) are not touched and go
+	// stale. The signer rules of SetIssuer apply to the current issuer.
+	// Refused: a NewKey already in use, a post-quantum key under a classical
+	// signer, and an ephemeral user
+	// without NewKey (jab never stored its key; with NewKey it is stored from
+	// then on). Revocations are not changed. On failure the user is unchanged.
+	Reissue(opts ReissueUserOptions) (string, error)
 	// UserPermissionLimits returns the user's permissions and limits.
 	UserPermissionLimits() jwt.UserPermissionLimits
 	// SetUserPermissionLimits replaces the user's permissions and limits.
