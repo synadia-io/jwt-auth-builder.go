@@ -57,8 +57,8 @@ func (t *ProviderSuite) Test_PQGreenfieldDefaultsAndAlgInheritance() {
 	t.Equal(ask, u.Issuer())
 	t.Equal(a.Subject(), u.IssuerAccount())
 
-	// AddWithAlg supports ML-DSA-65 and Ed25519 with full adaptive inheritance.
-	o65, err := auth.Operators().AddWithAlg("PQ65_OP", nkeys.AlgMLDSA65)
+	// Add with OperatorOptions supports ML-DSA-65 and Ed25519 with full adaptive inheritance.
+	o65, err := auth.Operators().Add("PQ65_OP", authb.OperatorOptions{Algorithm: algPtr(nkeys.AlgMLDSA65)})
 	t.NoError(err)
 	t.Equal(nkeys.AlgMLDSA65, o65.Algorithm())
 	a65, err := o65.Accounts().Add("A65")
@@ -68,7 +68,7 @@ func (t *ProviderSuite) Test_PQGreenfieldDefaultsAndAlgInheritance() {
 	t.NoError(err)
 	t.Equal(nkeys.AlgMLDSA65, u65.Algorithm())
 
-	oEd, err := auth.Operators().AddWithAlg("ED_OP", nkeys.AlgEd25519)
+	oEd, err := auth.Operators().Add("ED_OP", authb.OperatorOptions{Algorithm: algPtr(nkeys.AlgEd25519)})
 	t.NoError(err)
 	t.Equal(nkeys.AlgEd25519, oEd.Algorithm())
 	aEd, err := oEd.Accounts().Add("AED")
@@ -153,7 +153,7 @@ func (t *ProviderSuite) Test_PQOperatorReissueAndSIGHUPRotation() {
 	t.NoError(nc.Flush())
 
 	// Rotate operator Ed25519 -> ML-DSA-44 (ConvertToSigningKey defaults to true).
-	newOpJWT, err := o.Reissue(authb.ReissueOperatorOptions{
+	newOpJWT, err := o.Reissue(authb.ReissueOptions{
 		Algorithm: algPtr(nkeys.AlgMLDSA44),
 	})
 	t.NoError(err)
@@ -219,7 +219,7 @@ func (t *ProviderSuite) Test_PQOperatorReissueAndSIGHUPRotation() {
 	t.Equal(a.Subject(), a2.Subject())
 
 	// Downgrade PQ -> Ed25519 MUST be rejected (even with Force: true).
-	_, err = o2.Reissue(authb.ReissueOperatorOptions{
+	_, err = o2.Reissue(authb.ReissueOptions{
 		Algorithm: algPtr(nkeys.AlgEd25519),
 		Force:     true,
 	})
@@ -238,7 +238,7 @@ func (t *ProviderSuite) Test_PQOperatorReissueAndSIGHUPRotation() {
 		}
 	}
 	t.NotNil(pqOpSKKey)
-	_, err = o2.Reissue(authb.ReissueOperatorOptions{
+	_, err = o2.Reissue(authb.ReissueOptions{
 		NewKey: pqOpSKKey,
 		Force:  true,
 	})
@@ -246,7 +246,7 @@ func (t *ProviderSuite) Test_PQOperatorReissueAndSIGHUPRotation() {
 	t.Contains(err.Error(), "already an operator signing key")
 
 	// Rotate ML-DSA-44 -> ML-DSA-65 with ConvertToSigningKey: false (re-signs accounts, returns new Operator JWT).
-	reissued2, err := o2.Reissue(authb.ReissueOperatorOptions{
+	reissued2, err := o2.Reissue(authb.ReissueOptions{
 		Algorithm:           algPtr(nkeys.AlgMLDSA65),
 		ConvertToSigningKey: boolPtr(false),
 	})
@@ -263,14 +263,14 @@ func (t *ProviderSuite) Test_PQOperatorReissueAndSIGHUPRotation() {
 	pubOnly, err := authb.KeyFrom(o3Data.Key.Public, nkeys.PrefixByteOperator)
 	t.NoError(err)
 	o3Data.Key = pubOnly
-	_, err = o3.Reissue(authb.ReissueOperatorOptions{
+	_, err = o3.Reissue(authb.ReissueOptions{
 		Algorithm: algPtr(nkeys.AlgMLDSA87),
 	})
 	t.Error(err)
 	t.Contains(err.Error(), "outgoing operator root private seed")
 
 	lostOpID := o3.Subject()
-	reissuedForce, err := o3.Reissue(authb.ReissueOperatorOptions{
+	reissuedForce, err := o3.Reissue(authb.ReissueOptions{
 		Algorithm: algPtr(nkeys.AlgMLDSA87),
 		Force:     true,
 	})
@@ -315,17 +315,17 @@ func (t *ProviderSuite) Test_PQAccountReissueImmutableSubjectAndDecoupledPrincip
 	t.Equal(origSub, uOld.Issuer())
 
 	// Account rotation MUST fail while operator is still classical.
-	_, err = a.Reissue(authb.ReissueAccountOptions{Algorithm: algPtr(nkeys.AlgMLDSA44)})
+	_, err = a.Reissue(authb.ReissueOptions{Algorithm: algPtr(nkeys.AlgMLDSA44)})
 	t.Error(err)
 	t.Contains(err.Error(), "requires a post-quantum operator")
 
 	// Rotate operator to ML-DSA-44 first.
-	_, err = o.Reissue(authb.ReissueOperatorOptions{Algorithm: algPtr(nkeys.AlgMLDSA44)})
+	_, err = o.Reissue(authb.ReissueOptions{Algorithm: algPtr(nkeys.AlgMLDSA44)})
 	t.NoError(err)
 
 	// Rotate SYS account (verifies Operator.Claim.SystemAccount stays identical!).
 	sysOrigSub := sysAcc.Subject()
-	sysRotJWT, err := sysAcc.Reissue(authb.ReissueAccountOptions{Algorithm: algPtr(nkeys.AlgMLDSA44)})
+	sysRotJWT, err := sysAcc.Reissue(authb.ReissueOptions{Algorithm: algPtr(nkeys.AlgMLDSA44)})
 	t.NoError(err)
 	t.NotEmpty(sysRotJWT)
 	t.Equal(sysOrigSub, sysAcc.Subject())
@@ -335,7 +335,7 @@ func (t *ProviderSuite) Test_PQAccountReissueImmutableSubjectAndDecoupledPrincip
 	t.Equal(sysOrigSub, sysFromOp.Subject())
 
 	// Rotate account A: Ed25519 -> ML-DSA-44 with immutable Subject!
-	reissuedAccJWT, err := a.Reissue(authb.ReissueAccountOptions{
+	reissuedAccJWT, err := a.Reissue(authb.ReissueOptions{
 		Algorithm: algPtr(nkeys.AlgMLDSA44),
 	})
 	t.NoError(err)
@@ -399,11 +399,11 @@ func (t *ProviderSuite) Test_PQAccountReissueImmutableSubjectAndDecoupledPrincip
 	t.NoError(err)
 	t.Equal(origSub, uPQR.IssuerAccount())
 
-	// Second rotation: ML-DSA-44 -> ML-DSA-65 with KeepPreviousSigningKey: false re-issues u_pq with new principal key!
+	// Second rotation: ML-DSA-44 -> ML-DSA-65 with ConvertToSigningKey: false re-issues u_pq with new principal key!
 	oldP1ID := aReloaded.(*authb.AccountData).Key.ID
-	rotJWT2, err := aReloaded.Reissue(authb.ReissueAccountOptions{
-		Algorithm:              algPtr(nkeys.AlgMLDSA65),
-		KeepPreviousSigningKey: boolPtr(false),
+	rotJWT2, err := aReloaded.Reissue(authb.ReissueOptions{
+		Algorithm:           algPtr(nkeys.AlgMLDSA65),
+		ConvertToSigningKey: boolPtr(false),
 	})
 	t.NoError(err)
 	t.NotEmpty(rotJWT2)
@@ -418,7 +418,7 @@ func (t *ProviderSuite) Test_PQAccountReissueImmutableSubjectAndDecoupledPrincip
 	t.Equal(origSub, uPQAfter.IssuerAccount())
 
 	// Reject classical downgrade target algorithm and promoting existing PQ signing key.
-	_, err = aReloaded.Reissue(authb.ReissueAccountOptions{Algorithm: algPtr(nkeys.AlgEd25519)})
+	_, err = aReloaded.Reissue(authb.ReissueOptions{Algorithm: algPtr(nkeys.AlgEd25519)})
 	t.Error(err)
 	pqAccSKID, err := aReloaded.ScopedSigningKeys().Add()
 	t.NoError(err)
@@ -430,7 +430,7 @@ func (t *ProviderSuite) Test_PQAccountReissueImmutableSubjectAndDecoupledPrincip
 		}
 	}
 	t.NotNil(pqAccSK)
-	_, err = aReloaded.Reissue(authb.ReissueAccountOptions{NewKey: pqAccSK})
+	_, err = aReloaded.Reissue(authb.ReissueOptions{NewKey: pqAccSK})
 	t.Error(err)
 	t.Contains(err.Error(), "already a signing key of account")
 
@@ -476,16 +476,16 @@ func (t *ProviderSuite) Test_PQStrictSigningKeyUsageOperatorAndAccount() {
 	t.Error(err)
 
 	// Account.Reissue under Operator.StrictSigningKeyUsage == true (with Account.StrictSigningKeyUsage == false)
-	// must reject KeepPreviousSigningKey: true and default nil to false!
+	// must reject ConvertToSigningKey: true and default nil to false!
 	opStrictOldPrincipal := a.(*authb.AccountData).Claim.PrincipalID()
-	_, err = a.Reissue(authb.ReissueAccountOptions{
-		Algorithm:              algPtr(nkeys.AlgMLDSA65),
-		KeepPreviousSigningKey: boolPtr(true),
+	_, err = a.Reissue(authb.ReissueOptions{
+		Algorithm:           algPtr(nkeys.AlgMLDSA65),
+		ConvertToSigningKey: boolPtr(true),
 	})
 	t.Error(err)
 	t.Contains(err.Error(), "strict signing key usage")
 
-	opStrictRot, err := a.Reissue(authb.ReissueAccountOptions{Algorithm: algPtr(nkeys.AlgMLDSA65)})
+	opStrictRot, err := a.Reissue(authb.ReissueOptions{Algorithm: algPtr(nkeys.AlgMLDSA65)})
 	t.NoError(err)
 	t.NotEmpty(opStrictRot)
 	t.NotContains(a.ScopedSigningKeys().List(), opStrictOldPrincipal)
@@ -567,16 +567,16 @@ func (t *ProviderSuite) Test_PQStrictSigningKeyUsageOperatorAndAccount() {
 	t.Error(err)
 	t.Contains(err.Error(), "cannot delete account signing key")
 
-	// Account.Reissue with KeepPreviousSigningKey: true is rejected under Account.StrictSigningKeyUsage!
-	_, err = a.Reissue(authb.ReissueAccountOptions{
-		Algorithm:              algPtr(nkeys.AlgMLDSA87),
-		KeepPreviousSigningKey: boolPtr(true),
+	// Account.Reissue with ConvertToSigningKey: true is rejected under Account.StrictSigningKeyUsage!
+	_, err = a.Reissue(authb.ReissueOptions{
+		Algorithm:           algPtr(nkeys.AlgMLDSA87),
+		ConvertToSigningKey: boolPtr(true),
 	})
 	t.Error(err)
 	t.Contains(err.Error(), "strict signing key usage")
 
-	// Account.Reissue with KeepPreviousSigningKey: nil defaults to false and succeeds!
-	rotTok, err := a.Reissue(authb.ReissueAccountOptions{Algorithm: algPtr(nkeys.AlgMLDSA87)})
+	// Account.Reissue with ConvertToSigningKey: nil defaults to false and succeeds!
+	rotTok, err := a.Reissue(authb.ReissueOptions{Algorithm: algPtr(nkeys.AlgMLDSA87)})
 	t.NoError(err)
 	t.NotEmpty(rotTok)
 	t.True(a.StrictSigningKeyUsage())
@@ -648,7 +648,7 @@ func Test_PQMemResolverAndJSONRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	a, err := o.Accounts().Add("JSON_ACC")
 	require.NoError(t, err)
-	_, err = a.Reissue(authb.ReissueAccountOptions{Algorithm: algPtr(nkeys.AlgMLDSA65)})
+	_, err = a.Reissue(authb.ReissueOptions{Algorithm: algPtr(nkeys.AlgMLDSA65)})
 	require.NoError(t, err)
 	u, err := a.Users().Add("JSON_USR", "")
 	require.NoError(t, err)
@@ -675,7 +675,7 @@ func Test_PQMemResolverAndJSONRoundTrip(t *testing.T) {
 	require.Error(t, cb.Add([]byte(aOther.JWT())))
 
 	// Out-of-order foreign CLASSICAL Ed25519 account added BEFORE PQ operator must also be rejected!
-	oClassical, err := auth.Operators().AddWithAlg("ED_OP", nkeys.AlgEd25519)
+	oClassical, err := auth.Operators().Add("ED_OP", authb.OperatorOptions{Algorithm: algPtr(nkeys.AlgEd25519)})
 	require.NoError(t, err)
 	aClassical, err := oClassical.Accounts().Add("ED_ACC")
 	require.NoError(t, err)
@@ -724,9 +724,9 @@ func (t *ProviderSuite) Test_PQAuditRegressions() {
 	uRev, err := a.Users().Add("u_rev", "")
 	t.NoError(err)
 	t.NoError(a.Revocations().Add(uRev.Subject(), time.Now().Add(time.Minute)))
-	_, err = a.Reissue(authb.ReissueAccountOptions{
-		Algorithm:              algPtr(nkeys.AlgMLDSA65),
-		KeepPreviousSigningKey: boolPtr(false),
+	_, err = a.Reissue(authb.ReissueOptions{
+		Algorithm:           algPtr(nkeys.AlgMLDSA65),
+		ConvertToSigningKey: boolPtr(false),
 	})
 	t.Error(err)
 	t.Contains(err.Error(), "revoked")
@@ -828,10 +828,10 @@ func (t *ProviderSuite) Test_PQAuditRegressions() {
 	t.NoError(err)
 
 	// 6. SetIssuer rejects classical operator signing key for PQ account and preserves prior issuer.
-	oMix, err := auth.Operators().AddWithAlg("MIX_OP", nkeys.AlgEd25519)
+	oMix, err := auth.Operators().Add("MIX_OP", authb.OperatorOptions{Algorithm: algPtr(nkeys.AlgEd25519)})
 	t.NoError(err)
 	oldClassicalOpID := oMix.Subject()
-	_, err = oMix.Reissue(authb.ReissueOperatorOptions{Algorithm: algPtr(nkeys.AlgMLDSA44)})
+	_, err = oMix.Reissue(authb.ReissueOptions{Algorithm: algPtr(nkeys.AlgMLDSA44)})
 	t.NoError(err)
 	aPQ, err := oMix.Accounts().Add("PQ_ONLY")
 	t.NoError(err)
@@ -840,7 +840,7 @@ func (t *ProviderSuite) Test_PQAuditRegressions() {
 	t.Equal(origIssuer, aPQ.Issuer())
 
 	// 7. Deleting an in-use classical account signing key is rejected (prevents unloadable store).
-	oEd, err := auth.Operators().AddWithAlg("ED_DEL_OP", nkeys.AlgEd25519)
+	oEd, err := auth.Operators().Add("ED_DEL_OP", authb.OperatorOptions{Algorithm: algPtr(nkeys.AlgEd25519)})
 	t.NoError(err)
 	aEd, err := oEd.Accounts().Add("ED_DEL_ACC")
 	t.NoError(err)
@@ -941,13 +941,13 @@ func Test_PQRollbackOnSignFailure(t *testing.T) {
 	origU2Issuer := u2.Issuer()
 	origU2Tok := u2.JWT()
 
-	// 3. Inject failure on the 2nd user re-issue during Account.Reissue(KeepPreviousSigningKey: false):
+	// 3. Inject failure on the 2nd user re-issue during Account.Reissue(ConvertToSigningKey: false):
 	// Sign calls in Account.Reissue: 0=a.issue(opSigner), 1=u1.issue, 2=u2.issue (FAIL!)
 	calls = 0
 	failAfter = 2
-	_, err = a.Reissue(authb.ReissueAccountOptions{
-		Algorithm:              algPtr(nkeys.AlgMLDSA65),
-		KeepPreviousSigningKey: boolPtr(false),
+	_, err = a.Reissue(authb.ReissueOptions{
+		Algorithm:           algPtr(nkeys.AlgMLDSA65),
+		ConvertToSigningKey: boolPtr(false),
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "injected mid-rotation sign failure")
@@ -980,7 +980,7 @@ func Test_PQKeyHelpersAndCustomKeysWithAlgFn(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	o, err := auth.Operators().AddWithAlg("CUST_OP", nkeys.AlgMLDSA87)
+	o, err := auth.Operators().Add("CUST_OP", authb.OperatorOptions{Algorithm: algPtr(nkeys.AlgMLDSA87)})
 	require.NoError(t, err)
 	require.Equal(t, nkeys.AlgMLDSA87, o.Algorithm())
 	require.Contains(t, seenAlgs, nkeys.AlgMLDSA87)
@@ -1017,9 +1017,9 @@ func Test_NscProviderPQKeySharding(t *testing.T) {
 	u44, err := a44.Users().Add("PQ44_SHARD_USR", "")
 	require.NoError(t, err)
 
-	o65, err := auth.Operators().AddWithAlg("PQ65_SHARD_OP", nkeys.AlgMLDSA65)
+	o65, err := auth.Operators().Add("PQ65_SHARD_OP", authb.OperatorOptions{Algorithm: algPtr(nkeys.AlgMLDSA65)})
 	require.NoError(t, err)
-	oEd, err := auth.Operators().AddWithAlg("ED_SHARD_OP", nkeys.AlgEd25519)
+	oEd, err := auth.Operators().Add("ED_SHARD_OP", authb.OperatorOptions{Algorithm: algPtr(nkeys.AlgEd25519)})
 	require.NoError(t, err)
 
 	require.NoError(t, auth.Commit())

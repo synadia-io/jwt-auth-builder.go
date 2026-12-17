@@ -165,14 +165,42 @@ func (o *OperatorData) SetSystemAccount(account Account) error {
 	return o.update()
 }
 
-func (o *OperatorData) Add(name string) (Account, error) {
-	sk, err := newKeyWithAlg(o.SigningService, nkeys.PrefixByteAccount, o.Algorithm())
+func (o *OperatorData) Add(name string, opts ...AccountOptions) (Account, error) {
+	opt, err := oneOpt("AccountOptions", opts)
+	if err != nil {
+		return nil, err
+	}
+	if opt.Algorithm != nil && (o.Claim == nil || !o.Claim.StrictSigningKeyUsage) {
+		// the operator identity key signs the account
+		if err := checkAlgBinding(*opt.Algorithm, o.Algorithm(), "account"); err != nil {
+			return nil, err
+		}
+	}
+	strict := o.Claim != nil && o.Claim.StrictSigningKeyUsage
+	if strict {
+		// refuse before a key is created when no operator signing key can sign it
+		want := o.Algorithm()
+		if opt.Algorithm != nil {
+			want = *opt.Algorithm
+		}
+		eligible := false
+		for _, k := range o.OperatorSigningKeys {
+			if !want.IsPostQuantum() || k.Algorithm().IsPostQuantum() {
+				eligible = true
+				break
+			}
+		}
+		if !eligible {
+			return nil, fmt.Errorf("strict operator has no signing key that can sign a %s account", want.String())
+		}
+	}
+	sk, err := newEntityKey(o.SigningService, nkeys.PrefixByteAccount, o.Algorithm(), opt.Algorithm)
 	if err != nil {
 		return nil, err
 	}
 	ac := jwt.NewAccountClaims(sk.Public)
 	ac.Name = name
-	if o.Claim != nil && o.Claim.StrictSigningKeyUsage {
+	if strict {
 		var opSigner *Key
 		for _, k := range o.OperatorSigningKeys {
 			if !sk.Algorithm().IsPostQuantum() || k.Algorithm().IsPostQuantum() {
@@ -310,7 +338,7 @@ func (o *OperatorData) IssueClaim(claim jwt.Claims, key string) (string, error) 
 	return o.SigningService.Sign(claim, k)
 }
 
-func (o *OperatorData) Reissue(opts ReissueOperatorOptions) (string, error) {
+func (o *OperatorData) Reissue(opts ReissueOptions) (string, error) {
 	if o.BaseData.readOnly {
 		return "", fmt.Errorf("operator is read-only")
 	}

@@ -11,16 +11,25 @@ type operatorSigningKeys struct {
 	data *OperatorData
 }
 
-func (os *operatorSigningKeys) Add() (string, error) {
-	k, err := os.add()
+func (os *operatorSigningKeys) Add(opts ...SigningKeyOptions) (string, error) {
+	opt, err := oneOpt("SigningKeyOptions", opts)
+	if err != nil {
+		return "", err
+	}
+	if opt.Algorithm != nil {
+		if err := checkAlgBinding(*opt.Algorithm, os.data.Algorithm(), "operator signing key"); err != nil {
+			return "", err
+		}
+	}
+	k, err := os.add(opt.Algorithm)
 	if err != nil {
 		return "", err
 	}
 	return k.ID, nil
 }
 
-func (os *operatorSigningKeys) add() (*Key, error) {
-	key, err := newKeyWithAlg(os.data.SigningService, nkeys.PrefixByteOperator, os.data.Algorithm())
+func (os *operatorSigningKeys) add(alg *nkeys.Alg) (*Key, error) {
+	key, err := newEntityKey(os.data.SigningService, nkeys.PrefixByteOperator, os.data.Algorithm(), alg)
 	if err != nil {
 		return nil, err
 	}
