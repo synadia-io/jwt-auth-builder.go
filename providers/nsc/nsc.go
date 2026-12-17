@@ -310,12 +310,23 @@ func checkNames(o *authb.OperatorData) error {
 				return err
 			}
 		}
+		// nsc files a user by name, so a second user with the same name
+		// would overwrite the first one's jwt
+		names := make(map[string]string, len(ad.UserDatas))
 		for _, ud := range ad.UserDatas {
-			if ud.Modified && !ud.Ephemeral {
-				if err := check("user", nscName(ud.Claim.Name)); err != nil {
+			if ud.Ephemeral {
+				continue
+			}
+			n := nscName(ud.Claim.Name)
+			if ud.Modified {
+				if err := check("user", n); err != nil {
 					return err
 				}
 			}
+			if other, ok := names[n]; ok {
+				return fmt.Errorf("account %q has two users named %q (%s and %s): the nsc store keeps one user per name", ad.EntityName, n, other, ud.Claim.Subject)
+			}
+			names[n] = ud.Claim.Subject
 		}
 	}
 	return nil
@@ -423,6 +434,8 @@ func (a *NscProvider) Store(operators []*authb.OperatorData) error {
 					u.Loaded = u.Claim.IssuedAt
 					u.Modified = false
 				}
+				// the jwt file is named by user, so a reissue just overwrote it
+				u.ReplacedSubjects = nil
 			}
 
 			for _, u := range account.DeletedUsers {

@@ -326,6 +326,125 @@ func (u *UserData) SetIssuer(key string) error {
 	return nil
 }
 
+// Reissue gives the user a new identity key, signed by its current issuer, and
+// returns the new public key. Name, claims and issuer are kept. On failure the
+// user is unchanged.
+func (u *UserData) Reissue(opts ReissueUserOptions) (string, error) {
+	if u.BaseData.readOnly {
+		return "", fmt.Errorf("user is read-only")
+	}
+	if u.Claim == nil || u.AccountData == nil || u.AccountData.Claim == nil {
+		return "", fmt.Errorf("user claim or account is missing")
+	}
+	if u.Ephemeral && opts.NewKey == nil {
+		return "", fmt.Errorf("user %q is ephemeral: its key was never stored, so reissue it with a NewKey", u.Name())
+	}
+	a := u.AccountData
+
+	// the current issuer signs, under the same rules as SetIssuer
+	issuer := u.Claim.Issuer
+	k, signingKey, err := a.getKey(issuer)
+	if err != nil {
+		if !a.Key.Matches(issuer) && !a.Claim.SigningKeys.Contains(issuer) {
+			return "", fmt.Errorf("user %q is issued by %q, which is no longer a key of account %q: re-sign the user with a current account key first", u.Name(), CanonicalKeyID(issuer), a.Name())
+		}
+		return "", fmt.Errorf("user %q: the private key of issuer %q is not available", u.Name(), CanonicalKeyID(issuer))
+	}
+	if !a.canSignWith(k) {
+		return "", fmt.Errorf("user %q: the private key of issuer %q is not available", u.Name(), k.ID)
+	}
+	if err := a.requireSigningKey(signingKey, "users"); err != nil {
+		return "", err
+	}
+
+	var newKey *Key
+	if opts.NewKey != nil {
+		// the user seed never goes through an external signer: it is always required
+		newKey, err = suppliedKey(opts.NewKey, nkeys.PrefixByteUser, "user", false)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		alg := k.Algorithm()
+		if alg == nkeys.AlgUnknown {
+			alg = a.Algorithm()
+		}
+		if opts.Algorithm != nil {
+			if err := checkAlgBinding(*opts.Algorithm, alg, "user"); err != nil {
+				return "", fmt.Errorf("user %q: %w", u.Name(), err)
+			}
+		}
+		newKey, err = newEntityKey(a.Operator.SigningService, nkeys.PrefixByteUser, alg, opts.Algorithm)
+		if err != nil {
+			return "", err
+		}
+		if len(newKey.Seed) == 0 {
+			return "", fmt.Errorf("user %q: the new user key has no private seed", u.Name())
+		}
+	}
+	if err := checkAlgBinding(newKey.Algorithm(), k.Algorithm(), "user"); err != nil {
+		return "", fmt.Errorf("user %q: %w", u.Name(), err)
+	}
+	if newKey.ID == u.Claim.Subject {
+		return "", fmt.Errorf("user %q: the new key must differ from the current user key", u.Name())
+	}
+	if owner, used := userKeyInUse(a.Operator, newKey.ID); used {
+		return "", fmt.Errorf("user %q: the new key %q is already in use by user %q", u.Name(), newKey.ID, owner)
+	}
+
+	oldSubject := u.Claim.Subject
+	oldKey := u.Key
+	ephemeral := u.Ephemeral
+	loaded := u.Loaded
+	restore := u.snapshot()
+	rollback := func() {
+		restore()
+		u.Key = oldKey
+		u.Ephemeral = ephemeral
+		u.Loaded = loaded
+	}
+
+	next, err := u.Claim.ChangeIdentity(newKey.Public)
+	if err != nil {
+		return "", err
+	}
+	u.Claim = next
+	u.Key = newKey
+	u.Ephemeral = false
+	if err := u.update(); err != nil {
+		rollback()
+		return "", err
+	}
+
+	a.Operator.AddedKeys = append(a.Operator.AddedKeys, newKey)
+	if !ephemeral && oldKey != nil {
+		a.Operator.DeletedKeys = append(a.Operator.DeletedKeys, oldKey.ID)
+	}
+	u.ReplacedSubjects = append(u.ReplacedSubjects, oldSubject)
+	return newKey.Public, nil
+}
+
+// userKeyInUse reports the name of a user, in any account the auth knows,
+// whose current subject is id, or that is pending deletion with that subject.
+func userKeyInUse(o *OperatorData, id string) (string, bool) {
+	operators := []*OperatorData{o}
+	if ai, ok := o.SigningService.(*AuthImpl); ok {
+		operators = ai.operators
+	}
+	for _, op := range operators {
+		for _, acc := range op.AccountDatas {
+			for _, list := range [][]*UserData{acc.UserDatas, acc.DeletedUsers} {
+				for _, other := range list {
+					if other.Claim != nil && other.Claim.Subject == id {
+						return other.Name(), true
+					}
+				}
+			}
+		}
+	}
+	return "", false
+}
+
 // signerIsScoped reports whether the user's current signer is a scoped key.
 // A signer that is no longer a key of the account is unknown: a user with
 // empty permissions then counts as scoped.
