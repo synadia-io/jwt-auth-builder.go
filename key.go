@@ -290,7 +290,7 @@ func KeyForWithAlg(p nkeys.PrefixByte, alg nkeys.Alg) (*Key, error) {
 			alg = DefaultCurveAlgorithm
 		}
 	}
-	k.Pair, err = nkeys.CreatePairWithAlg(p, alg)
+	k.Pair, err = nkeys.CreatePair(p, alg)
 	if err != nil {
 		return nil, err
 	}
