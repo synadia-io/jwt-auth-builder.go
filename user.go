@@ -78,20 +78,7 @@ func (u *UserData) update() error {
 		return fmt.Errorf("user is read-only")
 	}
 
-	issuer := u.Claim.Issuer
-	k, signingKey, err := u.AccountData.getKey(issuer)
-	if err != nil {
-		if !u.AccountData.Key.Matches(issuer) && !u.AccountData.Claim.SigningKeys.Contains(issuer) {
-			// rotated out by another tool: the builder can't re-sign it
-			return fmt.Errorf("user %q is issued by %q, which is no longer a key of account %q: re-sign the user with a current account key, or delete it", u.Name(), CanonicalKeyID(issuer), u.AccountData.Name())
-		}
-		return fmt.Errorf("user %q: the private key of issuer %q is not available", u.Name(), CanonicalKeyID(issuer))
-	}
-	if err := u.AccountData.requireSigningKey(signingKey, "users"); err != nil {
-		return err
-	}
-	u.Claim.IssuerAccount = u.AccountData.issuerAccountFor(k, signingKey)
-	token, err := u.AccountData.Operator.SigningService.Sign(u.Claim, k)
+	token, k, err := u.sign(u.Claim)
 	if err != nil {
 		return err
 	}
@@ -104,6 +91,29 @@ func (u *UserData) update() error {
 	u.Loaded = claim.IssuedAt
 	u.Modified = true
 	return nil
+}
+
+// sign signs c with the user's issuer, setting c.IssuerAccount, and returns
+// the token and the key that signed it. the user itself is not changed.
+func (u *UserData) sign(c *jwt.UserClaims) (string, *Key, error) {
+	issuer := c.Issuer
+	k, signingKey, err := u.AccountData.getKey(issuer)
+	if err != nil {
+		if !u.AccountData.Key.Matches(issuer) && !u.AccountData.Claim.SigningKeys.Contains(issuer) {
+			// rotated out by another tool: the builder can't re-sign it
+			return "", nil, fmt.Errorf("user %q is issued by %q, which is no longer a key of account %q: re-sign the user with a current account key, or delete it", u.Name(), CanonicalKeyID(issuer), u.AccountData.Name())
+		}
+		return "", nil, fmt.Errorf("user %q: the private key of issuer %q is not available", u.Name(), CanonicalKeyID(issuer))
+	}
+	if err := u.AccountData.requireSigningKey(signingKey, "users"); err != nil {
+		return "", nil, err
+	}
+	c.IssuerAccount = u.AccountData.issuerAccountFor(k, signingKey)
+	token, err := u.AccountData.Operator.SigningService.Sign(c, k)
+	if err != nil {
+		return "", nil, err
+	}
+	return token, k, nil
 }
 
 func (u *UserData) MaxSubscriptions() int64 {
@@ -238,26 +248,21 @@ func (u *UserData) Creds(expiry time.Duration) ([]byte, error) {
 	if u.Key.Seed == nil {
 		return nil, fmt.Errorf("user private key is not available")
 	}
-	// remember the current configuration
-	token := u.Token
-	origClaim := u.Claim
-	if expiry > 0 {
-		defer func() {
-			// restore the old values
-			u.Token = token
-			if decoded, derr := u.decodeToken(token, nil); derr == nil {
-				u.Claim = decoded
-			} else {
-				u.Claim = origClaim
-			}
-		}()
-		// if we have an expires, set it
-		u.Claim.Expires = time.Now().Add(expiry).Unix()
-		if err := u.update(); err != nil {
-			return nil, err
-		}
+	if expiry <= 0 {
+		return jwt.FormatUserConfig(u.Token, u.Key.Seed)
 	}
-	return jwt.FormatUserConfig(u.Token, u.Key.Seed)
+	if u.BaseData.readOnly {
+		return nil, fmt.Errorf("user is read-only")
+	}
+	// sign a copy with the expiry for these creds only; the user is unchanged.
+	// encoding sets only top-level fields, so a shallow copy is enough.
+	c := *u.Claim
+	c.Expires = time.Now().Add(expiry).Unix()
+	token, _, err := u.sign(&c)
+	if err != nil {
+		return nil, err
+	}
+	return jwt.FormatUserConfig(token, u.Key.Seed)
 }
 
 func (u *UserData) Issuer() string {

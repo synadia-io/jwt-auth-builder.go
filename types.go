@@ -606,6 +606,11 @@ type User interface {
 	Subject() string
 	// Creds generates a credentials for the specified user. A credentials file is
 	// an armored JWT and nkey secret that a client can use to connect to NATS.
+	// With expiry 0 the creds hold the user's current JWT. Otherwise a copy of
+	// the user's claim is signed with that expiry for these creds only; the user
+	// is not changed. Either way the creds reflect the user as it is in memory,
+	// including edits not yet committed: Commit first for creds that match the
+	// store. Needs the user's seed and, with an expiry, its issuer's key.
 	Creds(expiry time.Duration) ([]byte, error)
 	// Issuer returns the issuer of the user. Typically, this will be the account's
 	// ID or a signing key. If it is a signing key, IssuerAccount will return the

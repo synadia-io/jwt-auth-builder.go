@@ -277,6 +277,17 @@ func nscName(n string) string {
 	return store.SafeName(n)
 }
 
+// liveUserNamed reports whether a stored (non-ephemeral) user of the account
+// is filed under the nsc name n.
+func liveUserNamed(account *authb.AccountData, n string) bool {
+	for _, u := range account.UserDatas {
+		if !u.Ephemeral && nscName(u.EntityName) == n {
+			return true
+		}
+	}
+	return false
+}
+
 // checkNames rejects names of new and modified entities that nsc can't
 // store. Store runs it over every operator before any key or jwt is written.
 func checkNames(o *authb.OperatorData) error {
@@ -415,6 +426,10 @@ func (a *NscProvider) Store(operators []*authb.OperatorData) error {
 			}
 
 			for _, u := range account.DeletedUsers {
+				// a live user re-added under the same name was just written to this file
+				if liveUserNamed(account, nscName(u.EntityName)) {
+					continue
+				}
 				if err := s.Delete(store.Accounts, nscName(account.EntityName), store.Users, store.JwtName(nscName(u.EntityName))); err != nil && !os.IsNotExist(err) {
 					return err
 				}

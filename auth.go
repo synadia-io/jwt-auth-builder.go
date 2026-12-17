@@ -250,6 +250,11 @@ func (a *AuthImpl) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
 	}
+	for i, o := range v.Operators {
+		if o == nil {
+			return fmt.Errorf("operator %d is null", i)
+		}
+	}
 	a.operators = v.Operators
 	if a.opts == nil {
 		a.opts = &Options{KeysFn: KeyFor}

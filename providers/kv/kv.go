@@ -501,6 +501,10 @@ func (p *KvProvider) Store(operators []*ab.OperatorData) error {
 				}
 			}
 			for _, u := range a.DeletedUsers {
+				// a live user re-added with the same subject was just written to this entry
+				if liveUserWithSubject(a, u.Subject()) {
+					continue
+				}
 				if err := p.DeleteUser(u); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 					return err
 				}
@@ -663,6 +667,17 @@ func (p *KvProvider) StoreUser(u *ab.UserData) error {
 
 func (p *KvProvider) DeleteAccount(a *ab.AccountData) error {
 	return p.Kv.Delete(context.Background(), fmt.Sprintf("%s.%s", a.Operator.Subject(), a.Subject()))
+}
+
+// liveUserWithSubject reports whether a stored (non-ephemeral) user of the
+// account has the subject sub, which is its kv entry.
+func liveUserWithSubject(a *ab.AccountData, sub string) bool {
+	for _, u := range a.UserDatas {
+		if !u.Ephemeral && u.Subject() == sub {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *KvProvider) DeleteUser(u *ab.UserData) error {
