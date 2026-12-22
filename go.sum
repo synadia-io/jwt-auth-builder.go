@@ -8,8 +8,8 @@ github.com/minio/highwayhash v1.0.4 h1:asJizugGgchQod2ja9NJlGOWq4s7KsAWr5XUc9Clg
 github.com/minio/highwayhash v1.0.4/go.mod h1:GGYsuwP/fPD6Y9hMiXuapVvlIUEhFhMTh0rxU3ik1LQ=
 github.com/mitchellh/go-homedir v1.1.0 h1:lukF9ziXFxDFPkA1vsr5zpc1XuPDn/wFntq5mG+4E0Y=
 github.com/mitchellh/go-homedir v1.1.0/go.mod h1:SfyaCUpYCn1Vlf4IUYiD9fPX4A5wJrkLzIz1N1q0pr0=
-github.com/nats-io/jwt/v2 v2.9.2-0.20261216220420-db9dfbd1df8e h1:A1zK61JLpNW0XZkC+zXgEdXchRY+0Garg9G1MYenlp4=
-github.com/nats-io/jwt/v2 v2.9.2-0.20261216220420-db9dfbd1df8e/go.mod h1:WYvkDe8GziRZPlEvjz/4j0tpU2b4LNNOutlhz4IWP+4=
+github.com/nats-io/jwt/v2 v2.9.2-0.20261221213456-78e0347bccfa h1:ccQ8RzynPFXqEehHaggD08dKEHhGecHaXDYJn7t/I2E=
+github.com/nats-io/jwt/v2 v2.9.2-0.20261221213456-78e0347bccfa/go.mod h1:WYvkDe8GziRZPlEvjz/4j0tpU2b4LNNOutlhz4IWP+4=
 github.com/nats-io/nats-server/v2 v2.15.5-0.20261217154947-fca41cf00595 h1:iEXrTJcERTBJFUDrVobXHpSgfvkuYY26TTZdRwyswDw=
 github.com/nats-io/nats-server/v2 v2.15.5-0.20261217154947-fca41cf00595/go.mod h1:kWNtusJPXc9QkyRqN8RdBs7sDQGGdaUuFISzNC75Q24=
 github.com/nats-io/nats.go v1.56.0 h1:z1p2yNGsIEoz1j6QhRMmZi4WEiaPBXBeg6qMIM27wzY=

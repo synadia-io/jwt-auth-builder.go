@@ -3,7 +3,7 @@ module github.com/synadia-io/jwt-auth-builder.go
 go 1.27.0
 
 require (
-	github.com/nats-io/jwt/v2 v2.9.2-0.20261216220420-db9dfbd1df8e
+	github.com/nats-io/jwt/v2 v2.9.2-0.20261221213456-78e0347bccfa
 	github.com/nats-io/nats-server/v2 v2.15.5-0.20261217154947-fca41cf00595
 	github.com/nats-io/nats.go v1.56.0
 	github.com/nats-io/nkeys v0.5.2-0.20261216205001-86dd2f20595f
