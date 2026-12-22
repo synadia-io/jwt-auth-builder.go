@@ -269,6 +269,76 @@ func (u *UserData) Issuer() string {
 	return u.Claim.Issuer
 }
 
+// SetIssuer re-signs the user with key, which must be the account's principal
+// key or one of its signing keys, given as a full public key or canonical ID.
+// An empty key selects the principal key. Passing Issuer() re-signs with the
+// current signer: new iat/jti, nothing else changes. Scope rules apply: a user
+// can move to a scoped key only if its permissions and limits are the zero
+// value, and a scoped user can't move to an unscoped key. On failure the user
+// is unchanged.
+func (u *UserData) SetIssuer(key string) error {
+	if u.BaseData.readOnly {
+		return fmt.Errorf("user is read-only")
+	}
+	a := u.AccountData
+	if key == "" {
+		key = a.Claim.PrincipalID()
+	}
+	id, err := CanonicalIDFor(key, nkeys.PrefixByteAccount)
+	if err != nil {
+		return err
+	}
+	k, signingKey, err := a.getKey(id)
+	if err != nil {
+		if a.Claim.SigningKeys.Contains(id) {
+			return fmt.Errorf("user %q: the private key of signing key %q is not available", u.Name(), id)
+		}
+		return fmt.Errorf("user %q: %q is not the principal key or a signing key of account %q", u.Name(), id, a.Name())
+	}
+	if !a.canSignWith(k) {
+		return fmt.Errorf("user %q: the private key of %q is not available", u.Name(), k.ID)
+	}
+	if err := a.requireSigningKey(signingKey, "users"); err != nil {
+		return err
+	}
+	if err := checkAlgBinding(u.Algorithm(), k.Algorithm(), "user"); err != nil {
+		return fmt.Errorf("user %q: %w", u.Name(), err)
+	}
+
+	_, toScoped := a.ScopedSigningKeys().Contains(k.Public)
+	empty := u.Claim.HasEmptyPermissions()
+	if toScoped && !empty {
+		return fmt.Errorf("user %q has its own permissions and limits, which a scoped signing key does not allow: clear them first with SetUserPermissionLimits(jwt.UserPermissionLimits{}) (if the current signer can't sign, move to an unscoped signing key first)", u.Name())
+	}
+	if !toScoped && u.signerIsScoped(empty) {
+		return fmt.Errorf("user %q is scoped: moving it to unscoped key %q would grant it full account access", u.Name(), k.ID)
+	}
+
+	restore := u.snapshot()
+	rejectEdits := u.RejectEdits
+	u.Claim.Issuer = k.ID
+	u.RejectEdits = toScoped
+	if err := u.update(); err != nil {
+		restore()
+		u.RejectEdits = rejectEdits
+		return err
+	}
+	return nil
+}
+
+// signerIsScoped reports whether the user's current signer is a scoped key.
+// A signer that is no longer a key of the account is unknown: a user with
+// empty permissions then counts as scoped.
+func (u *UserData) signerIsScoped(emptyPermissions bool) bool {
+	if u.IsScoped() {
+		return true
+	}
+	a := u.AccountData
+	iss := u.Claim.Issuer
+	known := a.Key.Matches(iss) || a.Claim.SigningKeys.Contains(iss)
+	return !known && emptyPermissions
+}
+
 func (u *UserData) IssuerAccount() string {
 	if u.Claim.IssuerAccount != "" {
 		return u.Claim.IssuerAccount

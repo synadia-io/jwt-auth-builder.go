@@ -352,6 +352,20 @@ func (a *AccountData) signerKey(key string, what string) (*Key, bool, error) {
 	return k, signingKey, nil
 }
 
+// canSignWith reports whether k's private key is available to sign, either
+// as a seed or through an external signer.
+func (a *AccountData) canSignWith(k *Key) bool {
+	if len(k.Seed) > 0 || hasExternalSigner(a.Operator.SigningService) {
+		return true
+	}
+	if k.Pair != nil {
+		if seed, err := k.Pair.Seed(); err == nil && len(seed) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // issuerAccountFor returns the IssuerAccount value for a claim signed by k.
 func (a *AccountData) issuerAccountFor(k *Key, signingKey bool) string {
 	if signingKey || k.ID != a.Claim.Subject {
