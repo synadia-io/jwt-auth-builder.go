@@ -485,9 +485,12 @@ func (a *AccountData) IssueClaim(claim jwt.Claims, key string) (string, error) {
 	return a.Operator.SigningService.Sign(claim, k)
 }
 
-func (a *AccountData) Reissue(opts ReissueAccountOptions) (string, error) {
+func (a *AccountData) Reissue(opts ReissueOptions) (string, error) {
 	if a.BaseData.readOnly {
 		return "", fmt.Errorf("account is read-only")
+	}
+	if opts.Force {
+		return "", errors.New("account reissue does not support Force (operator only)")
 	}
 	if a.Operator == nil || a.Operator.Claim == nil || a.Operator.Key == nil {
 		return "", errors.New("account operator is not available")
@@ -511,8 +514,8 @@ func (a *AccountData) Reissue(opts ReissueAccountOptions) (string, error) {
 
 	effectiveStrict := a.isStrictSigningKeyUsage()
 	keepPrevSK := !effectiveStrict
-	if opts.KeepPreviousSigningKey != nil {
-		keepPrevSK = *opts.KeepPreviousSigningKey
+	if opts.ConvertToSigningKey != nil {
+		keepPrevSK = *opts.ConvertToSigningKey
 	}
 	if keepPrevSK && effectiveStrict {
 		return "", errors.New("cannot retain outgoing principal key in signing_keys when strict signing key usage is enabled")

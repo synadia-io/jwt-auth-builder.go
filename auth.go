@@ -136,6 +136,43 @@ func newKeyWithAlgRequired(svc IssuingService, p nkeys.PrefixByte, alg nkeys.Alg
 	return normalizeReturnedKey(k, req)
 }
 
+// oneOpt returns the single options value passed to an Add, the zero value when
+// none was passed, and an error when more than one was passed.
+func oneOpt[T any](what string, opts []T) (T, error) {
+	var zero T
+	switch len(opts) {
+	case 0:
+		return zero, nil
+	case 1:
+		return opts[0], nil
+	default:
+		return zero, fmt.Errorf("at most one %s value may be specified, got %d", what, len(opts))
+	}
+}
+
+// newEntityKey creates the key for a new entity: with explicit nil it uses def,
+// otherwise it requires exactly the explicit algorithm.
+func newEntityKey(svc IssuingService, p nkeys.PrefixByte, def nkeys.Alg, explicit *nkeys.Alg) (*Key, error) {
+	if explicit == nil {
+		return newKeyWithAlg(svc, p, def)
+	}
+	if *explicit == nkeys.AlgUnknown {
+		return nil, fmt.Errorf("options Algorithm must name a key algorithm, got %s", explicit.String())
+	}
+	return newKeyWithAlgRequired(svc, p, *explicit, true)
+}
+
+// checkAlgBinding refuses a post-quantum subject under a classical signer
+// before a key is created. for users and accounts, and for account signing
+// keys (a claim listing a post-quantum signing key), this is the jwt binding;
+// for operator signing keys it is jab policy, since jwt doesn't bind them.
+func checkAlgBinding(subject nkeys.Alg, signer nkeys.Alg, what string) error {
+	if subject.IsPostQuantum() && !signer.IsPostQuantum() {
+		return fmt.Errorf("a %s %s requires a post-quantum signer, but the signer is %s", subject.String(), what, signer.String())
+	}
+	return nil
+}
+
 type AuthImpl struct {
 	provider        AuthProvider
 	operators       []*OperatorData
@@ -285,19 +322,14 @@ func (a *OperatorsImpl) Get(name string) (Operator, error) {
 	return nil, ErrNotFound
 }
 
-func (a *OperatorsImpl) Add(name string) (Operator, error) {
-	return a.add(name, a.auth.defaultAlgFor(nkeys.PrefixByteOperator), false)
-}
-
-func (a *OperatorsImpl) AddWithAlg(name string, alg nkeys.Alg) (Operator, error) {
-	return a.add(name, alg, true)
-}
-
-func (a *OperatorsImpl) add(name string, alg nkeys.Alg, requireExact bool) (Operator, error) {
-	var err error
+func (a *OperatorsImpl) Add(name string, opts ...OperatorOptions) (Operator, error) {
+	opt, err := oneOpt("OperatorOptions", opts)
+	if err != nil {
+		return nil, err
+	}
 	data := &OperatorData{SigningService: a.auth}
 	data.EntityName = name
-	data.Key, err = newKeyWithAlgRequired(data.SigningService, nkeys.PrefixByteOperator, alg, requireExact)
+	data.Key, err = newEntityKey(data.SigningService, nkeys.PrefixByteOperator, a.auth.defaultAlgFor(nkeys.PrefixByteOperator), opt.Algorithm)
 	if err != nil {
 		return nil, err
 	}
