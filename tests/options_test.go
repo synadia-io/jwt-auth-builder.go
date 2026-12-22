@@ -179,7 +179,7 @@ func (t *ProviderSuite) Test_AddOptionsPQUnderClassicalRefused() {
 	t.NoError(err)
 	t.NoError(s.SetStrictSigningKeyUsage(true))
 	_, err = s.Accounts().Add("C", authb.AccountOptions{Algorithm: &pq})
-	t.ErrorContains(err, "strict operator has no signing key that can sign a ml-dsa-44 account")
+	t.ErrorContains(err, "strict operator has no signing key that can sign a "+pq.String()+" account")
 	t.Empty(s.Accounts().List())
 	c, err := s.Accounts().Add("C", authb.AccountOptions{Algorithm: algPtr(nkeys.AlgEd25519)})
 	t.NoError(err)
