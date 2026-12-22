@@ -16,8 +16,8 @@ github.com/nats-io/nats.go v1.56.0 h1:z1p2yNGsIEoz1j6QhRMmZi4WEiaPBXBeg6qMIM27wz
 github.com/nats-io/nats.go v1.56.0/go.mod h1:y+DZoD1oBOYfZTU681eTUiUjI0vbqYGixNVFHcjHJ0k=
 github.com/nats-io/nkeys v0.5.2-0.20261216205001-86dd2f20595f h1:DG7cBNohSy1tasfhjb+gR64Q5hB9yuibL1VzpH42Pdw=
 github.com/nats-io/nkeys v0.5.2-0.20261216205001-86dd2f20595f/go.mod h1:uW11UJeGch9rq87bAJivzw0wB1ns6ZmaumlPpcJbFB8=
-github.com/nats-io/nsc/v2 v2.16.1-0.20261217001447-569aa30e96c3 h1:NIdTqm/cyiVBHNY1FrVTnV4jVdIp+aoiJu7+yDHra7s=
-github.com/nats-io/nsc/v2 v2.16.1-0.20261217001447-569aa30e96c3/go.mod h1:+9Q+ZydB9tiPefG7G3VEjtRRUtIPatSnikt8lIWtiho=
+github.com/nats-io/nsc/v2 v2.16.1-0.20261216232850-04b027f754b8 h1:Wrdjaw/eFTPJtuVSIVPhGSMbJWuq8gLgTF7xyf1Xj6M=
+github.com/nats-io/nsc/v2 v2.16.1-0.20261216232850-04b027f754b8/go.mod h1:+9Q+ZydB9tiPefG7G3VEjtRRUtIPatSnikt8lIWtiho=
 github.com/nats-io/nuid v1.0.1 h1:5iA8DT8V7q8WK2EScv2padNa/rTESc1KdnPw4TC2paw=
 github.com/nats-io/nuid v1.0.1/go.mod h1:19wcPz3Ph3q0Jbyiqsd0kePYG7A95tJPxeL+1OSON2c=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=

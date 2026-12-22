@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nats-io/jwt/v2"
 	authb "github.com/synadia-io/jwt-auth-builder.go"
 	"github.com/synadia-io/jwt-auth-builder.go/providers/nsc"
 )
@@ -87,7 +88,7 @@ func (t *ProviderSuite) Test_CredsWithExpiryLeavesUserUnchanged() {
 
 	creds, err := u.Creds(time.Hour)
 	t.Require().NoError(err)
-	ct, err := credsJWT(creds)
+	ct, err := jwt.ParseDecoratedJWT(creds)
 	t.Require().NoError(err)
 	uc, err := authb.DecodeUserClaimsForAccount(ct, a.(*authb.AccountData).Claim)
 	t.Require().NoError(err)
@@ -102,7 +103,7 @@ func (t *ProviderSuite) Test_CredsWithExpiryLeavesUserUnchanged() {
 	// without an expiry the creds hold the user's own jwt
 	creds, err = u.Creds(0)
 	t.Require().NoError(err)
-	ct, err = credsJWT(creds)
+	ct, err = jwt.ParseDecoratedJWT(creds)
 	t.Require().NoError(err)
 	t.Equal(ud.Token, ct)
 }

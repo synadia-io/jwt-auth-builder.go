@@ -5,6 +5,7 @@ import (
 
 	"github.com/nats-io/nkeys"
 
+	"github.com/nats-io/jwt/v2"
 	authb "github.com/synadia-io/jwt-auth-builder.go"
 )
 
@@ -310,7 +311,7 @@ func (t *ProviderSuite) Test_Creds() {
 	t.NotNil(u)
 	creds, err := u.Creds(time.Second)
 	t.NoError(err)
-	s, err := credsJWT(creds)
+	s, err := jwt.ParseDecoratedJWT(creds)
 	t.NoError(err)
 	uc, err := authb.DecodeUserClaimsForAccount(s, a.(*authb.AccountData).Claim)
 	t.NoError(err)
@@ -398,7 +399,7 @@ func (t *ProviderSuite) Test_UsersAddedPermsSave() {
 	creds, err := u.Creds(time.Hour * 24 * 365)
 	t.NoError(err)
 
-	token, err := credsJWT(creds)
+	token, err := jwt.ParseDecoratedJWT(creds)
 	t.NoError(err)
 
 	uc, err := authb.DecodeUserClaimsForAccount(token, a.(*authb.AccountData).Claim)
@@ -653,10 +654,4 @@ func (t *ProviderSuite) Test_LoadWithMissingKeys() {
 	_, err = o.Accounts().Add("B")
 	t.Error(err)
 	t.Contains(err.Error(), "no private key available")
-}
-
-// credsJWT returns the jwt in a creds file
-func credsJWT(creds []byte) (string, error) {
-	v, err := nkeys.FindBlock(creds, nkeys.BlockJWT)
-	return string(v), err
 }
