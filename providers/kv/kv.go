@@ -499,6 +499,10 @@ func (p *KvProvider) Store(operators []*ab.OperatorData) error {
 				if err := p.StoreUser(u); err != nil {
 					return err
 				}
+				// the old entries go only after the new one is written
+				if err := p.deleteReplacedSubjects(u); err != nil {
+					return err
+				}
 			}
 			for _, u := range a.DeletedUsers {
 				// a live user re-added with the same subject was just written to this entry
@@ -562,6 +566,9 @@ func (p *KvProvider) Store(operators []*ab.OperatorData) error {
 				if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", a.Subject(), u.Subject())); err != nil {
 					return err
 				}
+				if err := p.deleteReplacedSubjects(u); err != nil {
+					return err
+				}
 				if !u.Ephemeral && u.Key != nil {
 					if err := deleteKeyIfUnused(u.Key.ID); err != nil {
 						return err
@@ -570,6 +577,9 @@ func (p *KvProvider) Store(operators []*ab.OperatorData) error {
 			}
 			for _, u := range a.DeletedUsers {
 				if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", a.Subject(), u.Subject())); err != nil {
+					return err
+				}
+				if err := p.deleteReplacedSubjects(u); err != nil {
 					return err
 				}
 			}
@@ -680,8 +690,38 @@ func liveUserWithSubject(a *ab.AccountData, sub string) bool {
 	return false
 }
 
+// DeleteUser removes the user's entry and the entries of subjects it had
+// before a Reissue, so a user reissued and deleted before a commit leaves
+// nothing behind.
 func (p *KvProvider) DeleteUser(u *ab.UserData) error {
-	return p.Kv.Delete(context.Background(), fmt.Sprintf("%s.%s", u.AccountData.Subject(), u.Subject()))
+	if err := p.Kv.Delete(context.Background(), fmt.Sprintf("%s.%s", u.AccountData.Subject(), u.Subject())); err != nil {
+		return err
+	}
+	return p.deleteReplacedSubjects(u)
+}
+
+// deleteReplacedSubjects removes the entries of subjects the user had before a
+// Reissue, skipping any subject a live user of the account holds now.
+func (p *KvProvider) deleteReplacedSubjects(u *ab.UserData) error {
+	if len(u.ReplacedSubjects) == 0 {
+		return nil
+	}
+	live := make(map[string]struct{}, len(u.AccountData.UserDatas))
+	for _, lu := range u.AccountData.UserDatas {
+		if lu.Claim != nil {
+			live[lu.Claim.Subject] = struct{}{}
+		}
+	}
+	for _, sub := range u.ReplacedSubjects {
+		if _, ok := live[sub]; ok || sub == "" {
+			continue
+		}
+		if err := p.deleteEntryIfExists(fmt.Sprintf("%s.%s", u.AccountData.Subject(), sub)); err != nil {
+			return err
+		}
+	}
+	u.ReplacedSubjects = nil
+	return nil
 }
 
 func (p *KvProvider) Destroy() error {
